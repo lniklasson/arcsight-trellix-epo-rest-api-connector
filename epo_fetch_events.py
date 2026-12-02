@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.11.0
+#  Version  : 1.12.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,9 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.12.0 2026-12-02  --fetch-latest-id shows the newest AutoID in ePO and the config
+#                     line to start from it. start_index can be "latest": the first
+#                     run (no state file) then starts at the newest AutoID instead of 1.
 #  1.11.0 2026-12-02  --fetch-id ID|FROM-TO[,...] fetches exactly the given AutoIDs
 #                     (e.g. 15392277, 1-3, 1-3,7) without touching the state file.
 #                     --output-dir DIR overrides output_dir for one run.
@@ -89,6 +92,7 @@ Usage
   python epo_fetch_events.py                          # afterwards (e.g. scheduled)
   python epo_fetch_events.py --config other.json      # explicit config file
   python epo_fetch_events.py --fetch-id 1-3           # fetch exactly AutoID 1, 2 and 3 (state untouched)
+  python epo_fetch_events.py --fetch-latest-id        # show the newest AutoID in ePO
   python epo_fetch_events.py --debug                  # show everything the script does
 
 Config: without --config, epo_config.json, epo_config.example.json or
@@ -116,7 +120,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -166,7 +170,7 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     #              as separate configurations with different state/output directories.
     "mode": "events",
     "page_size": 1000,
-    "start_index": 1,            # first AutoID to fetch (inclusive)
+    "start_index": 1,            # first AutoID to fetch (inclusive), or "latest" = newest AutoID in ePO
     "extra_where": "",           # optional extra filter, ePO syntax, e.g. (eq EPOEvents.TenantId 1)
     "strip_table_prefix": True,  # "EPOEvents.ThreatName" -> "ThreatName" (required by the parser)
     "output_dir": "./epo_events",
@@ -741,22 +745,92 @@ def fetch_ids(cfg: dict, password: str, spec: str) -> int:
     return len(found)
 
 
+def parse_start_index(val: Any) -> Any:
+    """start_index: a positive integer or "latest". Returns int or "latest"; raises ValueError."""
+    if isinstance(val, str) and val.strip().lower() == "latest":
+        return "latest"
+    try:
+        n = int(str(val).strip())
+    except (TypeError, ValueError):
+        raise ValueError("start_index must be a number (e.g. 1) or \"latest\" (got {!r})".format(val))
+    if n < 1:
+        raise ValueError("start_index must be >= 1 (got {})".format(n))
+    return n
+
+
+def get_latest_auto_id(cfg: dict, client: "EpoClient") -> Optional[dict]:
+    """Newest event in ePO for the configured mode and extra_where:
+    {"auto_id": int, "received": str, "detected": str} or None if the table is empty."""
+    target = "EPExtendedEvent" if cfg["mode"] == "extended" else "EPOEvents"
+    params = {
+        "target": target,
+        "select": "(select (top 1) EPOEvents.AutoID EPOEvents.ReceivedUTC EPOEvents.DetectedUTC)",
+        "order": "(order (desc EPOEvents.AutoID))",
+        ":output": "json",
+    }
+    if cfg["extra_where"]:
+        params["where"] = "(where {})".format(cfg["extra_where"])
+    rows = client.query(params)
+    if not rows:
+        return None
+    r = rows[0]
+    return {"auto_id": int(r.get("EPOEvents.AutoID")), "received": r.get("EPOEvents.ReceivedUTC"),
+            "detected": r.get("EPOEvents.DetectedUTC")}
+
+
+def fetch_latest_id(cfg: dict, password: str) -> bool:
+    """--fetch-latest-id: prints the newest AutoID and how to start from it."""
+    client = EpoClient(cfg, password)
+    latest = get_latest_auto_id(cfg, client)
+    if latest is None:
+        print("No events found in ePO (target {}{}).".format(
+            "EPExtendedEvent" if cfg["mode"] == "extended" else "EPOEvents",
+            ", extra_where " + cfg["extra_where"] if cfg["extra_where"] else ""))
+        return False
+    print("Latest AutoID: {}".format(latest["auto_id"]))
+    print("  received by ePO: {}".format(latest["received"]))
+    print("  detected:        {}".format(latest["detected"]))
+    state = load_state(Path(cfg["state_file"]))
+    if "last_auto_id" in state:
+        print("  state file:      last fetched AutoID {} -> approx. {} events not fetched yet".format(
+            state["last_auto_id"], max(0, latest["auto_id"] - int(state["last_auto_id"]))))
+    else:
+        print("  state file:      none yet (first run starts from start_index = {})".format(cfg["start_index"]))
+    print()
+    print("To start from this event on the first run, set in the config file:")
+    print('  "start_index": {},'.format(latest["auto_id"]))
+    print('or let the script look it up itself on the first run:')
+    print('  "start_index": "latest",')
+    print("(start_index is only used while there is no state file; delete {} to start over.)".format(
+        cfg["state_file"]))
+    return True
+
+
 def run(cfg: dict, password: str, start_override: Optional[int]) -> int:
     out_dir, state_path = Path(cfg["output_dir"]), Path(cfg["state_file"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
     state = load_state(state_path)
+    client = EpoClient(cfg, password)
     if start_override is not None:
         cursor = start_override - 1          # "from" (inclusive) -> gt (start-1)
         log.info("Start index set manually: AutoID >= %d", start_override)
     elif "last_auto_id" in state:
         cursor = int(state["last_auto_id"])
         log.info("Continuing after AutoID %d (last run %s)", cursor, state.get("last_run"))
+    elif parse_start_index(cfg["start_index"]) == "latest":
+        latest = get_latest_auto_id(cfg, client)
+        if latest is None:
+            cursor = 0
+            log.info("No state, start_index=latest: ePO has no events yet, starting from AutoID >= 1")
+        else:
+            cursor = latest["auto_id"] - 1
+            log.info("No state, start_index=latest: starting from the newest AutoID %d (received %s)",
+                     latest["auto_id"], latest["received"])
     else:
-        cursor = int(cfg["start_index"]) - 1
+        cursor = int(parse_start_index(cfg["start_index"])) - 1
         log.info("No state, starting from AutoID >= %d", cursor + 1)
 
-    client = EpoClient(cfg, password)
     enricher = Enricher(cfg, client)
     id_key = "AutoID" if cfg["strip_table_prefix"] else "EPOEvents.AutoID"
     pages = total = 0
@@ -887,8 +961,13 @@ def check_connection(cfg: dict, password: str) -> bool:
             print("  State: last fetched AutoID {} -> approx. {} new events waiting".format(
                 state["last_auto_id"], max(0, latest - int(state["last_auto_id"]))))
         else:
-            print("  State: no previous fetch; the first run starts from AutoID {} "
-                  "(start_index or --start-index)".format(cfg["start_index"]))
+            if parse_start_index(cfg["start_index"]) == "latest":
+                print("  State: no previous fetch; the first run starts from the newest AutoID {} "
+                      "(start_index = latest)".format(latest))
+            else:
+                print("  State: no previous fetch; the first run starts from AutoID {} "
+                      "(start_index or --start-index). Newest is {}, see --fetch-latest-id".format(
+                          cfg["start_index"], latest))
     print("Result: " + ("the connection works." if ok else "the connection has problems, see above."))
     return ok
 
@@ -934,7 +1013,9 @@ def basic_config_template() -> Dict[str, Any]:
         "_ca_cert": "OPTIONAL - CA certificate (.pem) that signed the ePO cert. Empty = system CA store",
         "ca_cert": d["ca_cert"],
 
-        "_start_index": "OPTIONAL - first AutoID fetched on the very first run (no state file yet)",
+        "_start_index": "OPTIONAL - first AutoID fetched on the very first run (no state file yet). "
+                        "A number, or \"latest\" = start from the newest event in ePO "
+                        "(see --fetch-latest-id)",
         "start_index": d["start_index"],
 
         "_output_dir": "OPTIONAL - directory for the JSON files read by the ArcSight Folder Follower",
@@ -1159,6 +1240,8 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
                     help="Fetch exactly these AutoIDs and exit: one id (15392277), a range (1-3) or a "
                          "comma-separated list (1-3,7). Written to output_dir like normal files; "
                          "the state file is not changed")
+    ap.add_argument("--fetch-latest-id", action="store_true",
+                    help="Show the newest AutoID in ePO and how to set start_index to it, then exit")
     ap.add_argument("--output-dir", metavar="DIR",
                     help="Write the JSON files to DIR instead of output_dir in the config (this run only)")
     ap.add_argument("--check-connection", action="store_true",
@@ -1201,6 +1284,11 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     cfg = load_config(args.config)
     if args.output_dir:
         cfg["output_dir"] = args.output_dir
+    try:
+        cfg["start_index"] = parse_start_index(cfg["start_index"])
+    except ValueError as exc:
+        log.error("Config: %s", exc)
+        sys.exit(2)
     if args.fetch_id and args.start_index is not None:
         log.error("--fetch-id and --start-index cannot be combined")
         sys.exit(2)
@@ -1231,6 +1319,12 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     if args.describe:
         describe_table(cfg, password, args.describe)
         return
+    if args.fetch_latest_id:
+        try:
+            sys.exit(0 if fetch_latest_id(cfg, password) else 1)
+        except Exception as exc:  # noqa: BLE001
+            log.error("--fetch-latest-id failed: %s", exc)
+            sys.exit(1)
     if args.fetch_id:
         try:
             found = fetch_ids(cfg, password, args.fetch_id)

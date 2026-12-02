@@ -25,7 +25,7 @@
   "_page_size": "Number of events per call/file",
   "page_size": 1000,
 
-  "_start_index": "First AutoID fetched on the very first run (when no state file exists)",
+  "_start_index": "First AutoID fetched on the very first run (when no state file exists). A number, or \"latest\" = start from the newest event in ePO (see --fetch-latest-id)",
   "start_index": 1,
 
   "_extra_where": "Optional extra filter in ePO syntax, e.g. (eq EPOEvents.TenantId 1). Empty = no filter",

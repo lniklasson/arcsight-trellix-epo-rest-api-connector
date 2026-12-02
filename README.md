@@ -32,7 +32,8 @@ pip install requests            # Python 3.6: pip install "requests==2.27.1"
 # edit epo_config.json: epo_url, username, password_b64, ca_cert, output_dir ...
 
 ./epo_fetch_events.py --check-connection     # test network, TLS, login, permissions
-./epo_fetch_events.py --start-index 1        # first run
+./epo_fetch_events.py --fetch-latest-id      # newest AutoID in ePO (optional)
+./epo_fetch_events.py --start-index 1        # first run (or set "start_index": "latest")
 ./epo_fetch_events.py                        # afterwards, e.g. from cron
 ```
 
@@ -52,6 +53,7 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 | `--config FILE` | Config file. Without it, `epo_config.json`, `epo_config.example.json`, `config.example.json` are searched |
 | `--start-index N` | Fetch from AutoID N (ignores the state) |
 | `--fetch-id ID` | Fetch exactly these AutoIDs: `15392277`, `1-3` or `1-3,7`. The state file is not changed |
+| `--fetch-latest-id` | Show the newest AutoID in ePO and the `start_index` line to start from it |
 | `--output-dir DIR` | Write the JSON files to DIR instead of `output_dir` (this run only) |
 | `--check-connection` | Test connection, login, query permission and enrichment. Exit 0 = OK |
 | `--describe TABLE` | Show columns/related tables in ePO, e.g. `EPOComputerProperties` |
@@ -63,6 +65,17 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 
 Required fields: `epo_url`, `username` and a password (`password_b64` or the `password_env`
 variable). The script stops with a clear error if `epo_url` or `username` is missing.
+
+### Where the first run starts
+
+`start_index` is only used while there is no state file. Set it to a number to start from that
+AutoID, or to `"latest"` to skip the history and start from the newest event in ePO:
+
+```json
+"start_index": "latest",
+```
+
+`--fetch-latest-id` shows the newest AutoID if you prefer to set a fixed number.
 
 ### Fetching specific events
 
