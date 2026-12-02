@@ -8,6 +8,8 @@ epo_state.json
 epo_events/
 *.json.part
 debug.log
+*.log
+*.log.[0-9]*
 
 # Python
 __pycache__/

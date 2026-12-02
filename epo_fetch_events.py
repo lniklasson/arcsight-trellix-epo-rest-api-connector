@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.13.0
+#  Version  : 1.14.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,11 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.14.0 2026-12-02  Log file epo_fetch_events.log next to the script with short
+#                     information about each run (start/end, pages, errors).
+#                     Rotated automatically: log_max_mb (default 100), log_backups
+#                     generations .1, .2 ... (default 1), log_level (default INFO).
+#                     log_file can point elsewhere. --debug also logs DEBUG to the file.
 #  1.13.0 2026-12-02  --verify-config-file [FILE] checks a config offline: JSON syntax,
 #                     required fields, value types and ranges, files/directories,
 #                     misspelled keys and file permissions. Exit 0 = OK, 1 = errors.
@@ -114,6 +119,7 @@ import getpass
 import ipaddress
 import json
 import logging
+import logging.handlers
 import os
 import re
 import socket
@@ -126,10 +132,16 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
+# File-only logger for summaries of commands that print to the console (no duplicate on screen)
+flog = logging.getLogger("epo_fetch_file")
+flog.propagate = False
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+LOG_FILE_NAME = "epo_fetch_events.log"
 
 # Columns in EPOEvents (present for all threat events)
 COLUMNS_EPOEVENTS = """
@@ -198,6 +210,11 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     # Event description ("Name") looked up per ThreatEventID -> CEF name
     "enrich_event_names": True,
     "event_desc_language": "0409",   # 0409 = English
+    # --- Log file ------------------------------------------------------------------------
+    "log_file": "",              # empty = epo_fetch_events.log in the script's directory
+    "log_level": "INFO",         # DEBUG, INFO, WARNING or ERROR (--debug always logs DEBUG)
+    "log_max_mb": 100,           # rotate when the file is larger than this (MB)
+    "log_backups": 1,            # rotated generations kept: .1 (.2, .3 ...); the oldest is deleted
 }
 
 
@@ -794,6 +811,7 @@ def fetch_latest_id(cfg: dict, password: str) -> bool:
             ", extra_where " + cfg["extra_where"] if cfg["extra_where"] else ""))
         return False
     print("Latest AutoID: {}".format(latest["auto_id"]))
+    flog.info("Latest AutoID in ePO: %s (received %s)", latest["auto_id"], latest["received"])
     print("  received by ePO: {}".format(latest["received"]))
     print("  detected:        {}".format(latest["detected"]))
     state = load_state(Path(cfg["state_file"]))
@@ -884,6 +902,7 @@ def check_connection(cfg: dict, password: str) -> bool:
 
     def result(name: str, passed: bool, detail: str) -> None:
         print("  [{}] {:<22} {}".format("OK  " if passed else "FAIL", name, detail))
+        (flog.info if passed else flog.error)("check-connection: %s %s: %s", "OK" if passed else "FAIL", name, detail)
 
     print("Checking connection to {} as '{}'".format(cfg["epo_url"], cfg["username"]))
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
@@ -975,6 +994,7 @@ def check_connection(cfg: dict, password: str) -> bool:
                       "(start_index or --start-index). Newest is {}, see --fetch-latest-id".format(
                           cfg["start_index"], latest))
     print("Result: " + ("the connection works." if ok else "the connection has problems, see above."))
+    (flog.info if ok else flog.error)("check-connection: %s", "the connection works" if ok else "problems found")
     return ok
 
 
@@ -1035,6 +1055,16 @@ def basic_config_template() -> Dict[str, Any]:
 
         "_page_size": "OPTIONAL - number of events per call/file",
         "page_size": d["page_size"],
+
+        "_log_level": "OPTIONAL - level in the log file epo_fetch_events.log next to the script: "
+                      "DEBUG, INFO, WARNING or ERROR",
+        "log_level": d["log_level"],
+
+        "_log_max_mb": "OPTIONAL - rotate the log file when it is larger than this many MB",
+        "log_max_mb": d["log_max_mb"],
+
+        "_log_backups": "OPTIONAL - rotated generations to keep (.1, .2 ...); the oldest is deleted",
+        "log_backups": d["log_backups"],
     }
 
 
@@ -1093,6 +1123,78 @@ def validate_required(cfg: Dict[str, Any]) -> None:
         for p in problems:
             log.error("REQUIRED field missing in %s: %s", src, p)
         sys.exit(2)
+
+
+def log_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Validates the log settings: {"path", "level", "max_bytes", "backups"}. Raises ValueError."""
+    raw_path = str(cfg.get("log_file") or "").strip()
+    path = Path(raw_path) if raw_path else Path(__file__).resolve().parent / LOG_FILE_NAME
+    level = str(cfg.get("log_level") or "INFO").strip().upper()
+    if level == "WARN":
+        level = "WARNING"
+    if level not in LOG_LEVELS:
+        raise ValueError("log_level must be one of {} (got {!r})".format(", ".join(LOG_LEVELS), cfg.get("log_level")))
+    try:
+        max_mb = float(str(cfg.get("log_max_mb")).strip())
+    except (TypeError, ValueError):
+        raise ValueError("log_max_mb must be a number of megabytes (got {!r})".format(cfg.get("log_max_mb")))
+    if not 1 <= max_mb <= 100000:
+        raise ValueError("log_max_mb must be between 1 and 100000 (got {})".format(cfg.get("log_max_mb")))
+    try:
+        backups = int(str(cfg.get("log_backups")).strip())
+    except (TypeError, ValueError):
+        raise ValueError("log_backups must be a whole number (got {!r})".format(cfg.get("log_backups")))
+    if not 1 <= backups <= 99:
+        raise ValueError("log_backups must be between 1 and 99 (got {})".format(backups))
+    return {"path": path, "level": level, "max_bytes": int(max_mb * 1024 * 1024), "backups": backups}
+
+
+def setup_file_logging(cfg: Dict[str, Any], debug: bool,
+                       buffer: Optional[logging.handlers.MemoryHandler],
+                       start_msg: str = "") -> Optional[logging.Handler]:
+    """Adds a RotatingFileHandler (rotates at max_bytes, keeps .1 ... .N, deletes the oldest).
+    Messages buffered before the config was read are written first. If the file cannot be
+    opened, a warning is shown and the script continues without a log file."""
+    root = logging.getLogger()
+    try:
+        st = log_settings(cfg)
+    except ValueError as exc:
+        if buffer:
+            root.removeHandler(buffer)
+            buffer.close()
+        log.error("Config: %s", exc)
+        sys.exit(2)
+    level = logging.DEBUG if debug else getattr(logging, st["level"])
+    try:
+        st["path"].parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            str(st["path"]), maxBytes=st["max_bytes"], backupCount=st["backups"], encoding="utf-8")
+    except OSError as exc:
+        if buffer:
+            root.removeHandler(buffer)
+            buffer.close()
+        log.warning("Cannot write the log file %s (%s) - continuing without a log file", st["path"], exc)
+        return None
+    handler.setLevel(level)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-7s [%(process)d] %(message)s" if level > logging.DEBUG else
+        "%(asctime)s %(levelname)-7s [%(process)d] [%(funcName)s] %(message)s"))
+    root.addHandler(handler)
+    root.setLevel(min(root.level, level))
+    flog.addHandler(handler)
+    flog.setLevel(logging.DEBUG)
+    if start_msg:
+        flog.info(start_msg)
+    if buffer:
+        # MemoryHandler.flush() bypasses the target's level, so filter the buffer first
+        buffer.buffer = [r for r in buffer.buffer if r.levelno >= level]
+        buffer.setTarget(handler)
+        buffer.flush()
+        root.removeHandler(buffer)
+        buffer.close()
+    log.debug("Log file %s (level %s, rotate at %d MB, %d backup(s))", st["path"],
+              logging.getLevelName(level), st["max_bytes"] // (1024 * 1024), st["backups"])
+    return handler
 
 
 def verify_config_file(target: Optional[str]) -> bool:
@@ -1353,6 +1455,25 @@ def verify_config_file(target: Optional[str]) -> bool:
         age = int(time.time() - lock.stat().st_mtime)
         say("WARN", "lock file", "{} exists ({} s old) - a run is in progress or was killed".format(lock, age))
 
+    # --- log file
+    try:
+        lst = log_settings(cfg)
+        say("OK", "log_level", lst["level"])
+        if given("log_max_mb") or given("log_backups"):
+            say("OK", "log rotation", "at {} MB, {} generation(s)".format(cfg["log_max_mb"], lst["backups"]))
+        lp = lst["path"]
+        if lp.is_file():
+            if os.access(str(lp), os.W_OK):
+                say("OK", "log_file", "{} (exists, writable)".format(lp))
+            else:
+                say("ERROR", "log_file", "{} exists but is not writable for this user".format(lp))
+        elif lp.parent.is_dir() and os.access(str(lp.parent), os.W_OK):
+            say("OK", "log_file", "{} (will be created)".format(lp))
+        else:
+            say("WARN", "log_file", "{} cannot be created - the script runs without a log file".format(lp))
+    except ValueError as exc:
+        say("ERROR", "log settings", str(exc))
+
     # --- enrichment
     for key in ("enrich_systems", "enrich_event_names"):
         try:
@@ -1588,17 +1709,30 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         encode_password_interactive()
         return
 
+    root = logging.getLogger()
+    console = logging.StreamHandler(sys.stdout if args.debug else sys.stderr)
     if args.debug:
-        logging.basicConfig(level=logging.DEBUG, stream=sys.stdout,
-                            format="%(asctime)s %(levelname)-7s [%(funcName)s] %(message)s")
+        console.setLevel(logging.DEBUG)
+        console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s [%(funcName)s] %(message)s"))
+    else:
+        console.setLevel(logging.INFO)
+        console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root.addHandler(console)
+    root.setLevel(logging.DEBUG)   # handlers filter; lowered to what is needed after the log file is set up
+    # Messages logged before the config (and so the log file) is known are buffered
+    buffer = logging.handlers.MemoryHandler(capacity=10000, flushLevel=logging.CRITICAL + 1)
+    buffer.setLevel(logging.DEBUG)
+    root.addHandler(buffer)
+    if args.debug:
         logging.getLogger("urllib3").setLevel(logging.DEBUG)   # connections, TLS, proxy
         log.debug("Debug mode. epo_fetch_events %s, Python %s, requests %s, script %s",
                   __version__, sys.version.split()[0], requests.__version__, Path(__file__).resolve())
         log.debug("Arguments: %s", vars(args))
-    else:
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cfg = load_config(args.config)
+    root.setLevel(console.level)
+    setup_file_logging(cfg, args.debug, buffer, "=== Start epo_fetch_events {}: {} (config {})".format(
+        __version__, " ".join(sys.argv[1:]) or "incremental fetch", cfg.get("_config_path", "defaults")))
     if args.output_dir:
         cfg["output_dir"] = args.output_dir
     try:
@@ -1660,4 +1794,21 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
 
 
 if __name__ == "__main__":
-    main()
+    _t0 = time.time()
+    _code = 0
+    try:
+        main()
+    except SystemExit as _exc:
+        _code = _exc.code if isinstance(_exc.code, int) else (0 if _exc.code is None else 1)
+        raise
+    except KeyboardInterrupt:
+        _code = 130
+        flog.warning("Interrupted (Ctrl-C)")
+        raise
+    except Exception:
+        _code = 1
+        flog.exception("Unexpected error")
+        raise
+    finally:
+        if flog.handlers:
+            flog.info("=== End: exit code %s, %.1f s", _code, time.time() - _t0)

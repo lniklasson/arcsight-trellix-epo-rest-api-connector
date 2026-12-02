@@ -28,5 +28,10 @@
   "enrich_systems": true,
   "system_columns": ["SystemSerialNumber", "EmailAddress", "PlatformID", "SystemManufacturer", "SystemModel"],
   "enrich_event_names": true,
-  "event_desc_language": "0409"
+  "event_desc_language": "0409",
+
+  "log_file": "",
+  "log_level": "INFO",
+  "log_max_mb": 100,
+  "log_backups": 1
 }

@@ -59,6 +59,18 @@
   "enrich_event_names": true,
   "event_desc_language": "0409",
 
+  "_log_file": "Log file. Empty = epo_fetch_events.log in the same directory as the script",
+  "log_file": "",
+
+  "_log_level": "Level in the log file: DEBUG, INFO (default), WARNING or ERROR. --debug always logs DEBUG",
+  "log_level": "INFO",
+
+  "_log_max_mb": "Rotate the log file when it is larger than this many MB",
+  "log_max_mb": 100,
+
+  "_log_backups": "Rotated generations to keep: 1 = epo_fetch_events.log.1, 2 = .1 and .2 ... The oldest is deleted",
+  "log_backups": 1,
+
   "timeout": 120,
   "max_retries": 6,
 

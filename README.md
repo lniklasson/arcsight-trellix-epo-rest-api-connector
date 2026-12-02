@@ -93,6 +93,24 @@ inspect them. The files get the suffix `_fetchid.json`. They are written to `out
 
 AutoIDs that do not exist in ePO are reported as a warning. Exit code 1 if none was found.
 
+## Log file
+
+Every run writes short information to `epo_fetch_events.log` in the same directory as the
+script: start and end (with exit code and duration), where fetching started, each page
+written, warnings and errors. Passwords are never logged.
+
+The file is rotated automatically. With the defaults it is rotated at 100 MB into
+`epo_fetch_events.log.1`; at the next rotation the old `.1` is deleted.
+
+| Setting | Default | Description |
+|---|---|---|
+| `log_file` | `""` | Path of the log file. Empty = `epo_fetch_events.log` next to the script |
+| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. `--debug` always logs DEBUG |
+| `log_max_mb` | `100` | Rotate when the file is larger than this many MB |
+| `log_backups` | `1` | Generations kept (`.1`, `.2` ...). The oldest is deleted |
+
+If the log file cannot be written, a warning is shown and the script runs without it.
+
 ## Password
 
 Read in this order: environment variable `EPO_PASSWORD` → `password_b64` in the config → terminal prompt.
