@@ -17,6 +17,8 @@ local JSON files, plus an **ArcSight JSON Folder Follower parser** that maps the
 - Pagination with `top N` + `AutoID > x`, retry/backoff on 429/5xx/network errors, lock file
 - Atomic writes (`.json.part` → `.json`), so ArcSight never reads half-written files
 - Normalization: IPv4 (ePO integer → dotted notation), MAC (`00:11:22:AA:BB:CC`), ThreatHandled
+- Fields that are `null`, empty or `"null"` are left out of the JSON files (`omit_empty_values`),
+  so the ArcSight parser does not log errors for typed tokens
 - Enrichment according to ArcSight's ePO mapping: the ePO server, system properties per
   AgentGUID, event description per ThreatEventID (separate lookups, no join)
 - Python 3.6+, the only dependency is `requests`

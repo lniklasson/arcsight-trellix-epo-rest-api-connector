@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.14.0
+#  Version  : 1.15.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,10 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.15.0 2026-12-02  Fields whose value is null, an empty string or the string "null"
+#                     are left out of the JSON files (omit_empty_values, default true).
+#                     The ArcSight parser treats a missing field as empty, so typed
+#                     tokens (IPAddress, Integer, MacAddress ...) no longer fail on null.
 #  1.14.0 2026-12-02  Log file epo_fetch_events.log next to the script with short
 #                     information about each run (start/end, pages, errors).
 #                     Rotated automatically: log_max_mb (default 100), log_backups
@@ -132,7 +136,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -191,6 +195,7 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "start_index": 1,            # first AutoID to fetch (inclusive), or "latest" = newest AutoID in ePO
     "extra_where": "",           # optional extra filter, ePO syntax, e.g. (eq EPOEvents.TenantId 1)
     "strip_table_prefix": True,  # "EPOEvents.ThreatName" -> "ThreatName" (required by the parser)
+    "omit_empty_values": True,   # leave out fields that are null, "" or "null" (the parser fails on null)
     "output_dir": "./epo_events",
     "state_file": "./epo_state.json",
     "timeout": 120,
@@ -320,17 +325,33 @@ def epo_bool(val: Any) -> Any:
     return "true" if bool(val) else "false"
 
 
-def normalize(row: dict, strip: bool) -> dict:
+def is_empty_value(val: Any) -> bool:
+    """True for null, an empty/whitespace string and the string "null" (any case)."""
+    if val is None:
+        return True
+    if isinstance(val, str):
+        v = val.strip()
+        return not v or v.lower() == "null"
+    return False
+
+
+def normalize(row: dict, strip: bool, omit_empty: bool = True) -> dict:
     """Decodes IPv4 fields, normalizes MAC addresses and ThreatHandled, and strips the
-    table prefix ("EPOEvents.X" -> "X"). On a name clash "Table_X" is kept."""
+    table prefix ("EPOEvents.X" -> "X"). On a name clash "Table_X" is kept.
+    With omit_empty, fields that are null, "" or "null" are left out: the ArcSight parser
+    treats a missing field as empty, while null makes typed tokens fail."""
     out = {}  # type: Dict[str, Any]
     for key, val in row.items():
+        if omit_empty and is_empty_value(val):
+            continue
         if key.endswith("IPV4"):
             val = epo_ipv4(val)
         elif key.endswith("MAC"):
             val = epo_mac(val)
         elif key.endswith("ThreatHandled"):
             val = epo_bool(val)
+        if omit_empty and is_empty_value(val):     # e.g. an invalid MAC becomes None
+            continue
         short = key.split(".", 1)[-1] if strip else key
         if short in out:
             short = key.replace(".", "_")
@@ -601,7 +622,8 @@ class Enricher:
         guid = str(ev.get(pre + "AgentGUID") or "").strip().lower()
         if guid and guid in self.systems:
             for k, v in self.systems[guid].items():
-                ev.setdefault(k, v)
+                if not is_empty_value(v):
+                    ev.setdefault(k, v)
         eid = ev.get(pre + "ThreatEventID")
         if eid not in (None, "") and str(eid) in self.event_names:
             ev.setdefault("Name", self.event_names[str(eid)])
@@ -644,7 +666,8 @@ def prepare_events(rows: List[dict], cfg: dict, enricher: "Enricher", cursor: in
                    upper: Optional[int] = None) -> List[dict]:
     """Normalizes, filters (cursor < AutoID [<= upper]), sorts, removes duplicates and enriches."""
     id_key = "AutoID" if cfg["strip_table_prefix"] else "EPOEvents.AutoID"
-    events = [normalize(r, cfg["strip_table_prefix"]) for r in rows]
+    omit = as_bool(cfg.get("omit_empty_values", True))
+    events = [normalize(r, cfg["strip_table_prefix"], omit) for r in rows]
     if rows and log.isEnabledFor(logging.DEBUG):
         log.debug("First row raw:        %s", short(json.dumps(rows[0], ensure_ascii=False)))
         log.debug("First row normalized: %s", short(json.dumps(events[0], ensure_ascii=False)))
@@ -1409,6 +1432,15 @@ def verify_config_file(target: Optional[str]) -> bool:
         else:
             say("OK", "extra_where", ew)
 
+    try:
+        if as_bool(cfg["omit_empty_values"]):
+            if given("omit_empty_values"):
+                say("OK", "omit_empty_values", "true")
+        else:
+            say("WARN", "omit_empty_values", "false - null values are written and ArcSight logs parse "
+                "errors for typed tokens (IPAddress, Integer, MacAddress)")
+    except ValueError as exc:
+        say("ERROR", "omit_empty_values", str(exc))
     try:
         if as_bool(cfg["strip_table_prefix"]):
             say("OK", "strip_table_prefix", "true")

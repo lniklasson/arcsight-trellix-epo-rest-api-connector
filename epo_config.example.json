@@ -34,6 +34,9 @@
   "_strip_table_prefix": "true is required by the ArcSight parser (EPOEvents.ThreatName -> ThreatName)",
   "strip_table_prefix": true,
 
+  "_omit_empty_values": "true = leave out fields that are null, empty or \"null\" (recommended: the ArcSight parser logs errors for null in typed fields)",
+  "omit_empty_values": true,
+
   "_output_dir": "Directory for the JSON files read by the ArcSight Folder Follower",
   "output_dir": "/opt/trellix/epo_events",
 

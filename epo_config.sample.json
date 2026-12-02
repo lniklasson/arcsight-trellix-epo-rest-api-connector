@@ -12,6 +12,7 @@
   "start_index": 1,
   "extra_where": "",
   "strip_table_prefix": true,
+  "omit_empty_values": true,
 
   "output_dir": "/opt/trellix/epo_events",
   "state_file": "/opt/trellix/epo_state.json",
