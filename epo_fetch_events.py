@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.9.0
-#  Date     : 2026-11-13
+#  Version  : 1.9.1
+#  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
 #  Purpose  : Incrementally fetches Trellix ePO threat events into JSON files
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.9.1  2026-12-02  epo_url without scheme (e.g. "epo01:8443") now gets https://
+#                     added automatically instead of failing with "No connection
+#                     adapters were found". Invalid epo_url gives a clear error.
+#                     --check-connection reports invalid URLs instead of a traceback.
 #  1.9.0  2026-11-13  All comments, log messages, help texts and output in English.
 #  1.8.1  2026-11-13  MIT license. Published on GitHub.
 #  1.8.0  2026-11-05  Enrichment according to ArcSight's ePO mapping: the ePO server
@@ -103,7 +107,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.9.0"
+__version__ = "1.9.1"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -309,6 +313,28 @@ def as_bool(val: Any) -> bool:
             return False
         raise ValueError("Invalid boolean value: {!r} (use true or false)".format(val))
     return bool(val)
+
+
+def normalize_epo_url(url: Any) -> str:
+    """Adds https:// when the scheme is missing ("epo01:8443" -> "https://epo01:8443") and
+    validates the URL. Raises ValueError for an invalid URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("epo_url is empty")
+    fixed = raw if "://" in raw else "https://" + raw
+    parts = urllib.parse.urlparse(fixed)
+    if parts.scheme not in ("https", "http"):
+        raise ValueError("epo_url must start with https:// (got {!r})".format(raw))
+    if not parts.hostname:
+        raise ValueError("epo_url has no host name (got {!r})".format(raw))
+    try:
+        parts.port  # raises ValueError for a non-numeric port
+    except ValueError:
+        raise ValueError("epo_url has an invalid port (got {!r})".format(raw))
+    if fixed != raw:
+        log.warning("epo_url %r has no scheme, using %s - add https:// in the config to "
+                    "remove this warning", raw, fixed)
+    return fixed.rstrip("/")
 
 
 def tls_verify_setting(cfg: dict) -> Any:
@@ -687,6 +713,10 @@ def check_connection(cfg: dict, password: str) -> bool:
     except requests.Timeout:
         result("Network", False, "Timeout after {}s".format(timeout))
         return False
+    except requests.exceptions.RequestException as exc:   # InvalidSchema, InvalidURL, ...
+        result("URL", False, "{}".format(exc))
+        print("      -> Check epo_url in the config, e.g. \"https://epo01.example.local:8443\".")
+        return False
     result("Network + TLS", True, "HTTP {} from {}".format(resp.status_code, client.base))
 
     if resp.status_code == 401:
@@ -935,6 +965,11 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cfg = load_config(args.config)
+    try:
+        cfg["epo_url"] = normalize_epo_url(cfg["epo_url"])
+    except ValueError as exc:
+        log.error("Config: %s", exc)
+        sys.exit(2)
     try:
         cfg["_tls_verify"] = tls_verify_setting(cfg)
     except (ValueError, RuntimeError) as exc:

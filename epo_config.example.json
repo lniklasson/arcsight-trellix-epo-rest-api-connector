@@ -1,7 +1,7 @@
 {
   "_info": "Config for epo_fetch_events.py. Keys starting with _ are comments. Backslashes must be doubled: DOMAIN\\user",
 
-  "_epo_url": "Address of the ePO server incl. port (normally 8443)",
+  "_epo_url": "Address of the ePO server incl. https:// and port (normally 8443), e.g. https://epo01.example.local:8443",
   "epo_url": "https://epo.example.local:8443",
 
   "_username": "ePO account with permission to run queries against Threat Events. Domain account: DOMAIN\\user",
