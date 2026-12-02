@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.9.1
+#  Version  : 1.10.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,10 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.10.0 2026-12-02  --create-config-file [FILE] creates a basic config with the
+#                     REQUIRED fields marked (warns and asks before overwriting an
+#                     existing file, --force overwrites). Required fields (epo_url,
+#                     username, password) are validated before connecting.
 #  1.9.1  2026-12-02  epo_url without scheme (e.g. "epo01:8443") now gets https://
 #                     added automatically instead of failing with "No connection
 #                     adapters were found". Invalid epo_url gives a clear error.
@@ -75,6 +79,7 @@ NOTE: base64 is encoding, not encryption - it hides the password from casual vie
 anyone who can read the file can decode it. Protect the file with chmod 600.
 
 Usage
+  python epo_fetch_events.py --create-config-file     # create a basic epo_config.json
   python epo_fetch_events.py --encode-password        # create the password_b64 string
   python epo_fetch_events.py --check-connection       # test connection/login/permissions
   python epo_fetch_events.py --start-index 1          # first run
@@ -107,7 +112,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.9.1"
+__version__ = "1.10.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -789,6 +794,113 @@ def describe_table(cfg: dict, password: str, table: str) -> None:
     print(resp.text.strip())
 
 
+PLACEHOLDER = "CHANGE-ME"
+
+
+def basic_config_template() -> Dict[str, Any]:
+    """Basic config written by --create-config-file. Keys starting with _ are comments.
+    Fields marked REQUIRED must be filled in; the rest are optional with sensible defaults."""
+    d = DEFAULT_CONFIG
+    return {
+        "_info": "Basic config for epo_fetch_events.py {}. Fields marked REQUIRED must be filled in, "
+                 "OPTIONAL fields can be left as they are. Keys starting with _ are comments. "
+                 "All settings: see epo_config.example.json or --help.".format(__version__),
+
+        "_epo_url": "REQUIRED - address of the ePO server incl. https:// and port, e.g. "
+                    "https://epo01.example.local:8443",
+        "epo_url": "https://{}:8443".format(PLACEHOLDER),
+
+        "_username": "REQUIRED - ePO account with permission to run queries against Threat Events. "
+                     "Domain account: DOMAIN\\user",
+        "username": "",
+
+        "_password_b64": "REQUIRED (unless the password_env variable is set) - base64-encoded password, "
+                         "create with: ./epo_fetch_events.py --encode-password",
+        "password_b64": "",
+
+        "_password_env": "OPTIONAL - environment variable read before password_b64. Empty = not used",
+        "password_env": d["password_env"],
+
+        "_verify_tls": "OPTIONAL - true = verify the ePO TLS certificate (recommended), false = do not verify",
+        "verify_tls": d["verify_tls"],
+
+        "_ca_cert": "OPTIONAL - CA certificate (.pem) that signed the ePO cert. Empty = system CA store",
+        "ca_cert": d["ca_cert"],
+
+        "_start_index": "OPTIONAL - first AutoID fetched on the very first run (no state file yet)",
+        "start_index": d["start_index"],
+
+        "_output_dir": "OPTIONAL - directory for the JSON files read by the ArcSight Folder Follower",
+        "output_dir": d["output_dir"],
+
+        "_state_file": "OPTIONAL - file where the last fetched AutoID is stored",
+        "state_file": d["state_file"],
+
+        "_mode": "OPTIONAL - events = all threat events, extended = also hashes/paths/rules (fewer events)",
+        "mode": d["mode"],
+
+        "_page_size": "OPTIONAL - number of events per call/file",
+        "page_size": d["page_size"],
+    }
+
+
+def create_config_file(target: str, force: bool) -> None:
+    """--create-config-file: writes basic_config_template() to target (chmod 600).
+    An existing file is never overwritten without confirmation (or --force)."""
+    path = Path(target)
+    if path.exists():
+        if path.is_dir():
+            print("ERROR: {} is a directory. Give a file name, e.g. {}/epo_config.json".format(path, path),
+                  file=sys.stderr)
+            sys.exit(2)
+        print("WARNING: {} already exists ({} bytes, modified {}).".format(
+            path, path.stat().st_size,
+            datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")), file=sys.stderr)
+        if force:
+            print("--force given: overwriting.", file=sys.stderr)
+        elif sys.stdin.isatty():
+            answer = input("Overwrite it? The current content is lost. [y/N]: ").strip().lower()
+            if answer not in ("y", "yes", "j", "ja"):
+                print("Nothing written.", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print("Nothing written. Use --force to overwrite, or give another file name.", file=sys.stderr)
+            sys.exit(1)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(basic_config_template(), fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(str(tmp), str(path))
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+
+    print("Created {} (permissions 600).".format(path))
+    print("Fill in the REQUIRED fields:")
+    print("  epo_url       https://<your-epo-server>:8443")
+    print("  username      ePO account")
+    print("  password_b64  value from: {} --encode-password".format(Path(sys.argv[0]).name))
+    print("Then test with: {} --config {} --check-connection".format(Path(sys.argv[0]).name, path))
+
+
+def validate_required(cfg: Dict[str, Any]) -> None:
+    """Stops with a clear error if a REQUIRED field is missing or still has the placeholder."""
+    problems = []
+    if not str(cfg.get("epo_url") or "").strip() or PLACEHOLDER in str(cfg.get("epo_url")):
+        problems.append("epo_url is not set (e.g. https://epo01.example.local:8443)")
+    if not str(cfg.get("username") or "").strip() or PLACEHOLDER in str(cfg.get("username")):
+        problems.append("username is not set")
+    if problems:
+        src = cfg.get("_config_path") or "the config"
+        for p in problems:
+            log.error("REQUIRED field missing in %s: %s", src, p)
+        sys.exit(2)
+
+
 CONFIG_CANDIDATES = ["epo_config.json", "epo_config.example.json", "config.example.json"]
 
 
@@ -942,6 +1054,12 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     ap.add_argument("--describe", metavar="TABLE",
                     help="Show columns and related tables of an ePO table, e.g. EPOEvents "
                          "or EPOComputerProperties (* = all tables)")
+    ap.add_argument("--create-config-file", nargs="?", const="epo_config.json", metavar="FILE",
+                    help="Create a basic config file with the REQUIRED fields marked and exit "
+                         "(default file: epo_config.json in the current directory). Warns and asks "
+                         "before overwriting an existing file")
+    ap.add_argument("--force", action="store_true",
+                    help="With --create-config-file: overwrite an existing file without asking")
     ap.add_argument("--encode-password", action="store_true",
                     help="Create the base64 string for password_b64 in the config file and exit")
     ap.add_argument("--debug", "-v", "--verbose", dest="debug", action="store_true",
@@ -950,6 +1068,9 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
                          "Passwords are masked")
     args = ap.parse_args()
 
+    if args.create_config_file:
+        create_config_file(args.create_config_file, args.force)
+        return
     if args.encode_password:
         encode_password_interactive()
         return
@@ -965,6 +1086,7 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cfg = load_config(args.config)
+    validate_required(cfg)
     try:
         cfg["epo_url"] = normalize_epo_url(cfg["epo_url"])
     except ValueError as exc:

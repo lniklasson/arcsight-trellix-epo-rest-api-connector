@@ -25,8 +25,8 @@ local JSON files, plus an **ArcSight JSON Folder Follower parser** that maps the
 
 ```bash
 pip install requests            # Python 3.6: pip install "requests==2.27.1"
-cp epo_config.sample.json epo_config.json     # or epo_config.example.json (with explanations)
-chmod 600 epo_config.json
+./epo_fetch_events.py --create-config-file   # basic epo_config.json, REQUIRED fields marked
+# or: cp epo_config.sample.json epo_config.json && chmod 600 epo_config.json
 
 ./epo_fetch_events.py --encode-password      # create the value for "password_b64"
 # edit epo_config.json: epo_url, username, password_b64, ca_cert, output_dir ...
@@ -53,9 +53,14 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 | `--start-index N` | Fetch from AutoID N (ignores the state) |
 | `--check-connection` | Test connection, login, query permission and enrichment. Exit 0 = OK |
 | `--describe TABLE` | Show columns/related tables in ePO, e.g. `EPOComputerProperties` |
+| `--create-config-file [FILE]` | Create a basic config (default `epo_config.json`, chmod 600) with the REQUIRED fields marked. Warns and asks before overwriting an existing file |
+| `--force` | With `--create-config-file`: overwrite an existing file without asking |
 | `--encode-password` | Create the base64 string for `password_b64` |
 | `--debug` | Print everything the script does (passwords are masked) |
 | `--version` | Show the version |
+
+Required fields: `epo_url`, `username` and a password (`password_b64` or the `password_env`
+variable). The script stops with a clear error if `epo_url` or `username` is missing.
 
 ## Password
 
