@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.12.0
+#  Version  : 1.13.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,9 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.13.0 2026-12-02  --verify-config-file [FILE] checks a config offline: JSON syntax,
+#                     required fields, value types and ranges, files/directories,
+#                     misspelled keys and file permissions. Exit 0 = OK, 1 = errors.
 #  1.12.0 2026-12-02  --fetch-latest-id shows the newest AutoID in ePO and the config
 #                     line to start from it. start_index can be "latest": the first
 #                     run (no state file) then starts at the newest AutoID instead of 1.
@@ -86,6 +89,7 @@ anyone who can read the file can decode it. Protect the file with chmod 600.
 
 Usage
   python epo_fetch_events.py --create-config-file     # create a basic epo_config.json
+  python epo_fetch_events.py --verify-config-file     # check the config (offline)
   python epo_fetch_events.py --encode-password        # create the password_b64 string
   python epo_fetch_events.py --check-connection       # test connection/login/permissions
   python epo_fetch_events.py --start-index 1          # first run
@@ -105,7 +109,9 @@ Requires: Python 3.6+ and requests  (pip install requests)
 import argparse
 import base64
 import binascii
+import difflib
 import getpass
+import ipaddress
 import json
 import logging
 import os
@@ -120,7 +126,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -1089,6 +1095,311 @@ def validate_required(cfg: Dict[str, Any]) -> None:
         sys.exit(2)
 
 
+def verify_config_file(target: Optional[str]) -> bool:
+    """--verify-config-file: checks a config file without connecting to ePO.
+    Prints [OK]/[WARN]/[ERROR] per check and returns True when there are no errors."""
+    counts = {"OK": 0, "WARN": 0, "ERROR": 0}
+
+    def say(level: str, key: str, msg: str) -> None:
+        counts[level] += 1
+        print("  [{:<5}] {:<22} {}".format(level, key, msg))
+
+    # --- which file
+    if target:
+        path = Path(target)
+    else:
+        path = None
+        for d in (Path(__file__).resolve().parent, Path.cwd()):
+            for name in CONFIG_CANDIDATES:
+                if (d / name).is_file():
+                    path = d / name
+                    break
+            if path:
+                break
+        if path is None:
+            print("No config file found ({}). Give the file: --verify-config-file FILE".format(
+                ", ".join(CONFIG_CANDIDATES)))
+            return False
+    print("Verifying config file {}".format(path))
+
+    # --- file and JSON syntax
+    if not path.exists():
+        say("ERROR", "file", "does not exist")
+        return False
+    if not path.is_file():
+        say("ERROR", "file", "is not a regular file")
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        say("ERROR", "file", "cannot be read: {}".format(exc))
+        return False
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        lineno, colno = getattr(exc, "lineno", None), getattr(exc, "colno", None)
+        say("ERROR", "JSON syntax", str(exc))
+        if lineno:
+            line = text.splitlines()[lineno - 1] if lineno <= len(text.splitlines()) else ""
+            print("           line {}: {}".format(lineno, line))
+            print("           {}^".format(" " * (len("line {}: ".format(lineno)) + (colno or 1) - 1)))
+            if "\\" in line:
+                print("           Hint: backslashes must be doubled in JSON, e.g. \"DOMAIN\\\\user\"")
+        _verify_summary(counts)
+        return False
+    if not isinstance(raw, dict):
+        say("ERROR", "JSON syntax", "the file must contain a JSON object { ... }")
+        _verify_summary(counts)
+        return False
+    say("OK", "JSON syntax", "valid JSON object")
+
+    # --- permissions
+    if os.name == "posix":
+        mode = path.stat().st_mode & 0o777
+        has_pw = bool(raw.get("password_b64") or raw.get("password"))
+        if mode & 0o077 and has_pw:
+            say("WARN", "permissions", "{:o} - contains a password but is readable by others, "
+                "run: chmod 600 {}".format(mode, path))
+        else:
+            say("OK", "permissions", "{:o}".format(mode))
+
+    # --- unknown keys (typos)
+    cfg_keys = {k: v for k, v in raw.items() if not k.startswith("_")}
+    for key in sorted(set(cfg_keys) - set(DEFAULT_CONFIG)):
+        close = difflib.get_close_matches(key, list(DEFAULT_CONFIG), n=1, cutoff=0.6)
+        say("WARN", key, "unknown key, ignored" + (" - did you mean \"{}\"?".format(close[0]) if close else ""))
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update({k: v for k, v in cfg_keys.items() if k in DEFAULT_CONFIG})
+
+    def given(key: str) -> bool:
+        return key in cfg_keys
+
+    # --- REQUIRED: epo_url
+    url = str(cfg_keys.get("epo_url") or "").strip()
+    if not url:
+        say("ERROR", "epo_url", "REQUIRED - missing or empty")
+    elif PLACEHOLDER in url:
+        say("ERROR", "epo_url", "REQUIRED - still the placeholder {!r}".format(url))
+    else:
+        fixed = url if "://" in url else "https://" + url
+        parts = urllib.parse.urlparse(fixed)
+        try:
+            port = parts.port
+        except ValueError:
+            port = -1
+        if parts.scheme not in ("http", "https"):
+            say("ERROR", "epo_url", "must start with https:// (got {!r})".format(url))
+        elif not parts.hostname:
+            say("ERROR", "epo_url", "has no host name (got {!r})".format(url))
+        elif port == -1:
+            say("ERROR", "epo_url", "invalid port (got {!r})".format(url))
+        elif "://" not in url:
+            say("WARN", "epo_url", "no scheme, https:// is added automatically -> {}".format(fixed))
+        elif parts.scheme == "http":
+            say("WARN", "epo_url", "uses http:// - the password is sent unencrypted, use https://")
+        else:
+            say("OK", "epo_url", url)
+        if parts.path.strip("/") and parts.scheme in ("http", "https"):
+            say("WARN", "epo_url", "contains a path ({}) - normally only https://host:port".format(parts.path))
+
+    # --- REQUIRED: username
+    user = str(cfg_keys.get("username") or "").strip()
+    if not user:
+        say("ERROR", "username", "REQUIRED - missing or empty")
+    elif PLACEHOLDER in user:
+        say("ERROR", "username", "REQUIRED - still the placeholder")
+    else:
+        say("OK", "username", user)
+
+    # --- REQUIRED: password (one of the sources)
+    env_name = str(cfg.get("password_env") or "")
+    pw_ok = pw_bad = False
+    if env_name and os.environ.get(env_name):
+        say("OK", "password_env", "${} is set in this environment (used first)".format(env_name))
+        pw_ok = True
+    elif env_name:
+        say("OK", "password_env", "${} is not set here - password_b64 is used".format(env_name))
+    if cfg_keys.get("password_b64"):
+        try:
+            pw = decode_password(cfg_keys["password_b64"])
+            if pw:
+                say("OK", "password_b64", "valid base64 ({} characters decoded)".format(len(pw)))
+                pw_ok = True
+            else:
+                say("ERROR", "password_b64", "decodes to an empty password")
+        except ValueError:
+            say("ERROR", "password_b64", "not valid base64 - create it with --encode-password")
+            pw_bad = True
+    if cfg_keys.get("password"):
+        say("WARN", "password", "plain-text password - switch to password_b64 (--encode-password)")
+        pw_ok = True
+    if not pw_ok and not pw_bad:
+        say("ERROR", "password_b64", "REQUIRED - no password configured (password_b64 empty and ${} "
+            "not set). Without a terminal the script cannot ask for it".format(env_name or "<password_env>"))
+
+    # --- TLS
+    try:
+        verify = as_bool(cfg["verify_tls"]) if not (
+            isinstance(cfg["verify_tls"], str) and ("/" in cfg["verify_tls"] or "\\" in cfg["verify_tls"])) else True
+        ca = str(cfg.get("ca_cert") or "").strip()
+        if isinstance(cfg["verify_tls"], str) and ("/" in cfg["verify_tls"] or "\\" in cfg["verify_tls"]):
+            ca = cfg["verify_tls"]
+            say("WARN", "verify_tls", "contains a path (old format) - move it to ca_cert and set verify_tls to true")
+        if not verify:
+            say("WARN", "verify_tls", "false - the ePO certificate is NOT verified (testing only)")
+        else:
+            say("OK", "verify_tls", "true")
+        if ca:
+            if not verify:
+                say("OK", "ca_cert", "{} (not used while verify_tls is false)".format(ca))
+            elif not Path(ca).is_file():
+                say("ERROR", "ca_cert", "file does not exist: {}".format(ca))
+            else:
+                head = Path(ca).read_text(encoding="utf-8", errors="replace")[:4096]
+                if "BEGIN CERTIFICATE" in head:
+                    say("OK", "ca_cert", ca)
+                else:
+                    say("WARN", "ca_cert", "{} does not look like a PEM certificate (no BEGIN CERTIFICATE)".format(ca))
+        elif verify:
+            say("OK", "ca_cert", "empty - the system CA store is used")
+    except ValueError as exc:
+        say("ERROR", "verify_tls", str(exc))
+
+    # --- fetching
+    try:
+        si = parse_start_index(cfg["start_index"])
+        say("OK", "start_index", "latest (newest AutoID in ePO)" if si == "latest" else str(si))
+    except ValueError as exc:
+        say("ERROR", "start_index", str(exc))
+    if cfg["mode"] in ("events", "extended"):
+        say("OK", "mode", cfg["mode"])
+    else:
+        say("ERROR", "mode", "must be \"events\" or \"extended\" (got {!r})".format(cfg["mode"]))
+
+    def int_check(key: str, low: int, high: Optional[int] = None, warn_above: Optional[int] = None) -> None:
+        val = cfg[key]
+        if isinstance(val, bool) or not isinstance(val, int):
+            try:
+                val = int(str(val).strip())
+                say("WARN", key, "is a string ({!r}), write it as a number without quotes".format(cfg[key]))
+            except ValueError:
+                say("ERROR", key, "must be a whole number (got {!r})".format(cfg[key]))
+                return
+        if val < low or (high is not None and val > high):
+            say("ERROR", key, "must be between {} and {} (got {})".format(low, high if high else "...", val))
+        elif warn_above is not None and val > warn_above:
+            say("WARN", key, "{} is large - responses from ePO may be slow or time out".format(val))
+        elif given(key):
+            say("OK", key, str(val))
+
+    int_check("page_size", 1, 100000, warn_above=10000)
+    int_check("timeout", 1, 3600)
+    int_check("max_retries", 1, 100)
+    int_check("max_pages", 0)
+    int_check("lock_stale_seconds", 60)
+
+    if cfg["extra_where"]:
+        ew = str(cfg["extra_where"]).strip()
+        if ew.count("(") != ew.count(")"):
+            say("ERROR", "extra_where", "unbalanced parentheses: {}".format(ew))
+        elif not (ew.startswith("(") and ew.endswith(")")):
+            say("ERROR", "extra_where", "must be an ePO expression in parentheses, e.g. (eq EPOEvents.TenantId 1)")
+        else:
+            say("OK", "extra_where", ew)
+
+    try:
+        if as_bool(cfg["strip_table_prefix"]):
+            say("OK", "strip_table_prefix", "true")
+        else:
+            say("WARN", "strip_table_prefix", "false - the ArcSight parser expects true (fields without "
+                "the EPOEvents. prefix)")
+    except ValueError as exc:
+        say("ERROR", "strip_table_prefix", str(exc))
+
+    # --- directories and files
+    def dir_check(key: str, directory: Path, create_ok: bool = True) -> None:
+        if directory.is_dir():
+            if os.access(str(directory), os.W_OK):
+                say("OK", key, "{} (exists, writable)".format(directory))
+            else:
+                say("ERROR", key, "{} exists but is not writable for this user".format(directory))
+            return
+        if directory.exists():
+            say("ERROR", key, "{} exists but is not a directory".format(directory))
+            return
+        parent = directory.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if create_ok and os.access(str(parent), os.W_OK):
+            say("OK", key, "{} (does not exist yet, will be created)".format(directory))
+        else:
+            say("ERROR", key, "{} does not exist and cannot be created ({} not writable)".format(directory, parent))
+
+    dir_check("output_dir", Path(str(cfg["output_dir"])))
+    state_path = Path(str(cfg["state_file"]))
+    dir_check("state_file", state_path.parent)
+    if state_path.is_file():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            if "last_auto_id" in st:
+                say("OK", "state_file", "{} - last fetched AutoID {} (start_index is not used)".format(
+                    state_path, st["last_auto_id"]))
+            else:
+                say("WARN", "state_file", "{} has no last_auto_id".format(state_path))
+        except ValueError as exc:
+            say("ERROR", "state_file", "{} is not valid JSON ({}) - the next run fails".format(state_path, exc))
+    lock = state_path.with_suffix(".lock")
+    if lock.exists():
+        age = int(time.time() - lock.stat().st_mtime)
+        say("WARN", "lock file", "{} exists ({} s old) - a run is in progress or was killed".format(lock, age))
+
+    # --- enrichment
+    for key in ("enrich_systems", "enrich_event_names"):
+        try:
+            as_bool(cfg[key])
+            if given(key):
+                say("OK", key, str(cfg[key]).lower())
+        except ValueError as exc:
+            say("ERROR", key, str(exc))
+    cols = cfg["system_columns"]
+    if not isinstance(cols, list) or not all(isinstance(c, str) and c.strip() for c in cols):
+        say("ERROR", "system_columns", "must be a list of column names, e.g. [\"SystemSerialNumber\"]")
+    elif given("system_columns"):
+        say("OK", "system_columns", ", ".join(cols) if cols else "(empty - no system properties)")
+    lang = str(cfg["event_desc_language"])
+    if not re.fullmatch(r"[0-9A-Fa-f]{4}", lang):
+        say("ERROR", "event_desc_language", "must be a 4-digit language code like \"0409\" (got {!r})".format(lang))
+    elif given("event_desc_language"):
+        say("OK", "event_desc_language", lang)
+    sip = str(cfg.get("server_ip_address") or "").strip()
+    if sip:
+        try:
+            ipaddress.ip_address(sip)
+            say("OK", "server_ip_address", sip)
+        except ValueError:
+            say("ERROR", "server_ip_address", "not a valid IP address: {!r}".format(sip))
+    port = str(cfg.get("load_balance_http_port") or "").strip()
+    if port:
+        if port.isdigit() and 1 <= int(port) <= 65535:
+            say("OK", "load_balance_http_port", port)
+        else:
+            say("ERROR", "load_balance_http_port", "must be a port number 1-65535 (got {!r})".format(port))
+
+    _verify_summary(counts)
+    return counts["ERROR"] == 0
+
+
+def _verify_summary(counts: Dict[str, int]) -> None:
+    if counts["ERROR"]:
+        print("Result: {} error(s), {} warning(s) - fix the errors before running.".format(
+            counts["ERROR"], counts["WARN"]))
+    elif counts["WARN"]:
+        print("Result: the config is valid, {} warning(s). Test the connection with --check-connection.".format(
+            counts["WARN"]))
+    else:
+        print("Result: the config is valid. Test the connection with --check-connection.")
+
+
 CONFIG_CANDIDATES = ["epo_config.json", "epo_config.example.json", "config.example.json"]
 
 
@@ -1250,6 +1561,10 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     ap.add_argument("--describe", metavar="TABLE",
                     help="Show columns and related tables of an ePO table, e.g. EPOEvents "
                          "or EPOComputerProperties (* = all tables)")
+    ap.add_argument("--verify-config-file", nargs="?", const="", metavar="FILE",
+                    help="Check a config file without connecting to ePO: JSON syntax, REQUIRED fields, "
+                         "values, files/directories and permissions. Without FILE: --config or the "
+                         "default search. Exit 0 = valid, 1 = errors")
     ap.add_argument("--create-config-file", nargs="?", const="epo_config.json", metavar="FILE",
                     help="Create a basic config file with the REQUIRED fields marked and exit "
                          "(default file: epo_config.json in the current directory). Warns and asks "
@@ -1267,6 +1582,8 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     if args.create_config_file:
         create_config_file(args.create_config_file, args.force)
         return
+    if args.verify_config_file is not None:
+        sys.exit(0 if verify_config_file(args.verify_config_file or args.config) else 1)
     if args.encode_password:
         encode_password_interactive()
         return

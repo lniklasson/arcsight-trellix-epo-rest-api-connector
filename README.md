@@ -31,6 +31,7 @@ pip install requests            # Python 3.6: pip install "requests==2.27.1"
 ./epo_fetch_events.py --encode-password      # create the value for "password_b64"
 # edit epo_config.json: epo_url, username, password_b64, ca_cert, output_dir ...
 
+./epo_fetch_events.py --verify-config-file   # check the config (offline)
 ./epo_fetch_events.py --check-connection     # test network, TLS, login, permissions
 ./epo_fetch_events.py --fetch-latest-id      # newest AutoID in ePO (optional)
 ./epo_fetch_events.py --start-index 1        # first run (or set "start_index": "latest")
@@ -58,6 +59,7 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 | `--check-connection` | Test connection, login, query permission and enrichment. Exit 0 = OK |
 | `--describe TABLE` | Show columns/related tables in ePO, e.g. `EPOComputerProperties` |
 | `--create-config-file [FILE]` | Create a basic config (default `epo_config.json`, chmod 600) with the REQUIRED fields marked. Warns and asks before overwriting an existing file |
+| `--verify-config-file [FILE]` | Check a config offline: JSON syntax, REQUIRED fields, values, files/directories, misspelled keys, permissions. Exit 0 = valid, 1 = errors |
 | `--force` | With `--create-config-file`: overwrite an existing file without asking |
 | `--encode-password` | Create the base64 string for `password_b64` |
 | `--debug` | Print everything the script does (passwords are masked) |
