@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.10.0
+#  Version  : 1.11.0
 #  Date     : 2026-12-02
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,9 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.11.0 2026-12-02  --fetch-id ID|FROM-TO[,...] fetches exactly the given AutoIDs
+#                     (e.g. 15392277, 1-3, 1-3,7) without touching the state file.
+#                     --output-dir DIR overrides output_dir for one run.
 #  1.10.0 2026-12-02  --create-config-file [FILE] creates a basic config with the
 #                     REQUIRED fields marked (warns and asks before overwriting an
 #                     existing file, --force overwrites). Required fields (epo_url,
@@ -85,6 +88,7 @@ Usage
   python epo_fetch_events.py --start-index 1          # first run
   python epo_fetch_events.py                          # afterwards (e.g. scheduled)
   python epo_fetch_events.py --config other.json      # explicit config file
+  python epo_fetch_events.py --fetch-id 1-3           # fetch exactly AutoID 1, 2 and 3 (state untouched)
   python epo_fetch_events.py --debug                  # show everything the script does
 
 Config: without --config, epo_config.json, epo_config.example.json or
@@ -112,7 +116,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -580,7 +584,7 @@ class Enricher:
         return ev
 
 
-def build_params(cfg: dict, cursor: int) -> dict:
+def build_params(cfg: dict, cursor: int, upper: Optional[int] = None) -> dict:
     cols = [f"EPOEvents.{c}" for c in COLUMNS_EPOEVENTS]
     if cfg["mode"] == "extended":
         target = "EPExtendedEvent"
@@ -591,12 +595,16 @@ def build_params(cfg: dict, cursor: int) -> dict:
         raise ValueError("mode must be 'events' or 'extended'")
 
     cond = f"(gt EPOEvents.AutoID {int(cursor)})"
+    top = int(cfg["page_size"])
+    if upper is not None:                    # --fetch-id: cursor < AutoID <= upper
+        cond = f"(and {cond} (lt EPOEvents.AutoID {int(upper) + 1}))"
+        top = max(1, min(top, int(upper) - int(cursor)))
     if cfg["extra_where"]:
         cond = f"(and {cond} {cfg['extra_where']})"
 
     return {
         "target": target,
-        "select": f"(select (top {int(cfg['page_size'])}) {' '.join(cols)})",
+        "select": f"(select (top {top}) {' '.join(cols)})",
         "where": f"(where {cond})",
         "order": "(order (asc EPOEvents.AutoID))",
         ":output": "json",
@@ -604,6 +612,134 @@ def build_params(cfg: dict, cursor: int) -> dict:
 
 
 # --------------------------------------------------------------------------- main logic
+
+def prepare_events(rows: List[dict], cfg: dict, enricher: "Enricher", cursor: int,
+                   upper: Optional[int] = None) -> List[dict]:
+    """Normalizes, filters (cursor < AutoID [<= upper]), sorts, removes duplicates and enriches."""
+    id_key = "AutoID" if cfg["strip_table_prefix"] else "EPOEvents.AutoID"
+    events = [normalize(r, cfg["strip_table_prefix"]) for r in rows]
+    if rows and log.isEnabledFor(logging.DEBUG):
+        log.debug("First row raw:        %s", short(json.dumps(rows[0], ensure_ascii=False)))
+        log.debug("First row normalized: %s", short(json.dumps(events[0], ensure_ascii=False)))
+    before = len(events)
+    events = [e for e in events if int(e[id_key]) > cursor and (upper is None or int(e[id_key]) <= upper)]
+    if len(events) != before:
+        log.debug("Filtered out %d rows outside AutoID %d < x%s", before - len(events), cursor,
+                  "" if upper is None else " <= {}".format(upper))
+    events.sort(key=lambda e: int(e[id_key]))
+    seen, unique = set(), []
+    for e in events:                     # duplicates (same AutoID) are removed
+        if e[id_key] not in seen:
+            seen.add(e[id_key])
+            unique.append(e)
+    if len(unique) != len(events):
+        log.debug("Removed %d duplicates", len(events) - len(unique))
+    if not unique:
+        return unique
+    enricher.load()                      # loaded only once there are events
+    unique = [enricher.apply(e, cfg["strip_table_prefix"]) for e in unique]
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug("First row enriched:   %s", short(json.dumps(unique[0], ensure_ascii=False)))
+    return unique
+
+
+def write_events_file(out_dir: Path, cfg: dict, client: "EpoClient", events: List[dict],
+                      suffix: str = "", extra_meta: Optional[dict] = None) -> Path:
+    """Writes one page atomically as {"meta": {...}, "events": [...]} and returns the path."""
+    id_key = "AutoID" if cfg["strip_table_prefix"] else "EPOEvents.AutoID"
+    first, last = int(events[0][id_key]), int(events[-1][id_key])
+    now = datetime.now(timezone.utc)
+    fname = out_dir / f"epo_{cfg['mode']}_{first:012d}_{last:012d}_{now:%Y%m%dT%H%M%SZ}{suffix}.json"
+    meta = {"source": client.url, "collector_version": __version__,
+            "target_mode": cfg["mode"], "first_auto_id": first,
+            "last_auto_id": last, "count": len(events), "fetched_at": now.isoformat()}
+    meta.update(extra_meta or {})
+    atomic_write_json(fname, {"meta": meta, "events": events})
+    return fname
+
+
+def parse_id_spec(spec: str) -> List[List[int]]:
+    """'5' -> [[5,5]], '1-3' -> [[1,3]], '1-3,7,10-12' -> [[1,3],[7,7],[10,12]].
+    Overlapping/adjacent ranges are merged. Raises ValueError for invalid input."""
+    ranges = []
+    for part in str(spec).replace(" ", "").split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise ValueError("invalid id {!r}: use ID, FROM-TO or a comma-separated list, "
+                             "e.g. 15392277 or 1-3 or 1-3,7".format(part))
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        if a < 1 or b < a:
+            raise ValueError("invalid range {!r}: FROM must be >= 1 and <= TO".format(part))
+        ranges.append([a, b])
+    if not ranges:
+        raise ValueError("no id given")
+    ranges.sort()
+    merged = [ranges[0]]
+    for a, b in ranges[1:]:
+        if a <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def fetch_ids(cfg: dict, password: str, spec: str) -> int:
+    """--fetch-id: fetches exactly the given AutoIDs into output_dir. The state file is NOT
+    read or changed, so the normal incremental fetching is not affected."""
+    ranges = parse_id_spec(spec)
+    wanted = sum(b - a + 1 for a, b in ranges)
+    out_dir = Path(cfg["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log.info("Fetching AutoID %s (%d id%s) into %s - the state file is not changed",
+             ", ".join(str(a) if a == b else "{}-{}".format(a, b) for a, b in ranges),
+             wanted, "" if wanted == 1 else "s", out_dir)
+    client = EpoClient(cfg, password)
+    enricher = Enricher(cfg, client)
+    id_key = "AutoID" if cfg["strip_table_prefix"] else "EPOEvents.AutoID"
+    found = set()
+    files = 0
+    for start, end in ranges:
+        cursor = start - 1
+        while cursor < end:
+            log.debug("--- Fetching AutoID > %d and <= %d", cursor, end)
+            params = build_params(cfg, cursor, upper=end)
+            top = int(re.search(r"\(top (\d+)\)", params["select"]).group(1))
+            rows = client.query(params)
+            events = prepare_events(rows, cfg, enricher, cursor, upper=end)
+            if not events:
+                break
+            fname = write_events_file(out_dir, cfg, client, events, suffix="_fetchid",
+                                      extra_meta={"fetch_id": spec})
+            files += 1
+            ids = [int(e[id_key]) for e in events]
+            found.update(ids)
+            log.info("AutoID %d-%d (%d events) -> %s", ids[0], ids[-1], len(events), fname.name)
+            if ids[-1] <= cursor:
+                log.error("Cursor did not advance, aborting.")
+                break
+            cursor = ids[-1]
+            if len(rows) < top:              # short page = the range is done
+                break
+    missing = wanted - len(found)
+    if missing:
+        miss = []
+        for a, b in ranges:
+            for i in range(a, b + 1):
+                if i not in found:
+                    miss.append(i)
+                    if len(miss) >= 20:
+                        break
+            if len(miss) >= 20:
+                break
+        log.warning("%d of %d AutoIDs not found in ePO (deleted, not yet existing, or filtered by "
+                    "extra_where/mode): %s%s", missing, wanted, ", ".join(map(str, miss)),
+                    " ..." if missing > len(miss) else "")
+    log.info("Done: %d of %d events in %d files.", len(found), wanted, files)
+    return len(found)
+
 
 def run(cfg: dict, password: str, start_override: Optional[int]) -> int:
     out_dir, state_path = Path(cfg["output_dir"]), Path(cfg["state_file"])
@@ -630,42 +766,13 @@ def run(cfg: dict, password: str, start_override: Optional[int]) -> int:
     while True:
         log.debug("--- Fetching page %d: AutoID > %d", pages + 1, cursor)
         rows = client.query(build_params(cfg, cursor))
-        events = [normalize(r, cfg["strip_table_prefix"]) for r in rows]
-        if rows and log.isEnabledFor(logging.DEBUG):
-            log.debug("First row raw:        %s", short(json.dumps(rows[0], ensure_ascii=False)))
-            log.debug("First row normalized: %s", short(json.dumps(events[0], ensure_ascii=False)))
-        before = len(events)
-        events = [e for e in events if int(e[id_key]) > cursor]
-        if len(events) != before:
-            log.debug("Filtered out %d rows with AutoID <= %d", before - len(events), cursor)
-        events.sort(key=lambda e: int(e[id_key]))
+        events = prepare_events(rows, cfg, enricher, cursor)
         if not events:
             log.info("No more events.")
             break
-        # duplicates (same AutoID) are removed
-        seen, unique = set(), []
-        for e in events:
-            if e[id_key] not in seen:
-                seen.add(e[id_key])
-                unique.append(e)
-        if len(unique) != len(events):
-            log.debug("Removed %d duplicates", len(events) - len(unique))
-        events = unique
-        # enrichment (loaded only once there are new events)
-        enricher.load()
-        events = [enricher.apply(e, cfg["strip_table_prefix"]) for e in events]
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug("First row enriched:   %s", short(json.dumps(events[0], ensure_ascii=False)))
-
+        fname = write_events_file(out_dir, cfg, client, events)
         first, last = int(events[0][id_key]), int(events[-1][id_key])
         now = datetime.now(timezone.utc)
-        fname = out_dir / f"epo_{cfg['mode']}_{first:012d}_{last:012d}_{now:%Y%m%dT%H%M%SZ}.json"
-        atomic_write_json(fname, {
-            "meta": {"source": client.url, "collector_version": __version__,
-                     "target_mode": cfg["mode"], "first_auto_id": first,
-                     "last_auto_id": last, "count": len(events), "fetched_at": now.isoformat()},
-            "events": events,
-        })
         atomic_write_json(state_path, {"last_auto_id": last, "last_file": fname.name,
                                        "last_run": now.isoformat()})
         pages += 1
@@ -1048,6 +1155,12 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     ap.add_argument("--config", help="JSON config file. Without it, "
                     + ", ".join(CONFIG_CANDIDATES) + " is searched next to the script / in the current directory")
     ap.add_argument("--start-index", type=int, help="Fetch from this AutoID (inclusive, ignores the state)")
+    ap.add_argument("--fetch-id", metavar="ID",
+                    help="Fetch exactly these AutoIDs and exit: one id (15392277), a range (1-3) or a "
+                         "comma-separated list (1-3,7). Written to output_dir like normal files; "
+                         "the state file is not changed")
+    ap.add_argument("--output-dir", metavar="DIR",
+                    help="Write the JSON files to DIR instead of output_dir in the config (this run only)")
     ap.add_argument("--check-connection", action="store_true",
                     help="Only test network, TLS, login, query permission and enrichment against ePO "
                          "(fetches no events, writes no files). Exit 0 = OK, 1 = error")
@@ -1086,6 +1199,17 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cfg = load_config(args.config)
+    if args.output_dir:
+        cfg["output_dir"] = args.output_dir
+    if args.fetch_id and args.start_index is not None:
+        log.error("--fetch-id and --start-index cannot be combined")
+        sys.exit(2)
+    if args.fetch_id:
+        try:
+            parse_id_spec(args.fetch_id)
+        except ValueError as exc:
+            log.error("--fetch-id: %s", exc)
+            sys.exit(2)
     validate_required(cfg)
     try:
         cfg["epo_url"] = normalize_epo_url(cfg["epo_url"])
@@ -1107,6 +1231,13 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     if args.describe:
         describe_table(cfg, password, args.describe)
         return
+    if args.fetch_id:
+        try:
+            found = fetch_ids(cfg, password, args.fetch_id)
+        except Exception:
+            log.exception("--fetch-id failed.")
+            sys.exit(1)
+        sys.exit(0 if found else 1)
 
     lock_path = Path(cfg["state_file"]).with_suffix(".lock")
     with Lock(lock_path, cfg["lock_stale_seconds"]):

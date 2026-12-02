@@ -51,6 +51,8 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 |---|---|
 | `--config FILE` | Config file. Without it, `epo_config.json`, `epo_config.example.json`, `config.example.json` are searched |
 | `--start-index N` | Fetch from AutoID N (ignores the state) |
+| `--fetch-id ID` | Fetch exactly these AutoIDs: `15392277`, `1-3` or `1-3,7`. The state file is not changed |
+| `--output-dir DIR` | Write the JSON files to DIR instead of `output_dir` (this run only) |
 | `--check-connection` | Test connection, login, query permission and enrichment. Exit 0 = OK |
 | `--describe TABLE` | Show columns/related tables in ePO, e.g. `EPOComputerProperties` |
 | `--create-config-file [FILE]` | Create a basic config (default `epo_config.json`, chmod 600) with the REQUIRED fields marked. Warns and asks before overwriting an existing file |
@@ -61,6 +63,20 @@ password `ChangeMe!` encoded as base64) and must be replaced with your own.
 
 Required fields: `epo_url`, `username` and a password (`password_b64` or the `password_env`
 variable). The script stops with a clear error if `epo_url` or `username` is missing.
+
+### Fetching specific events
+
+`--fetch-id` re-fetches single events or ranges, e.g. to resend events to ArcSight or to
+inspect them. The files get the suffix `_fetchid.json`. They are written to `output_dir`
+(and picked up by ArcSight, which may create duplicates there) unless `--output-dir` is given:
+
+```bash
+./epo_fetch_events.py --fetch-id 15392277                       # one event
+./epo_fetch_events.py --fetch-id 15392277-15392280              # four events
+./epo_fetch_events.py --fetch-id 1-3,7 --output-dir /tmp/epo    # inspect without ArcSight
+```
+
+AutoIDs that do not exist in ePO are reported as a warning. Exit code 1 if none was found.
 
 ## Password
 
