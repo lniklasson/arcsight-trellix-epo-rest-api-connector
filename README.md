@@ -111,10 +111,20 @@ An account in the form `DOMAIN\user` is split: `DOMAIN` goes to `sourceNtDomain`
 System accounts such as `NT AUTHORITY\SYSTEM` or `NT INSTANS\SYSTEM` are not split, since the
 part before the backslash is not a domain there.
 
-The system in `TargetHostName` is found by its ePO system name (`EPOLeafNode.NodeName`, also
-when the event has an FQDN). The reporting agent's own system is only used when
-`TargetHostName` is empty. `LoggedOnUserSource` in Additional Data shows which system the users
-came from. Several users with the same domain are written as one domain plus the user names.
+When an event has no real user (only `SYSTEM`, `NT AUTHORITY\SYSTEM` or nothing), the device of
+the event is looked up in the order of `user_lookup_order`:
+
+1. `TargetHostName` ("Threat Target Host Name") - by ePO system name (`EPOLeafNode.NodeName`,
+   also for an FQDN) or, if it is an IP address, by `EPOComputerProperties.IPAddress`
+2. `TargetIPV4` - by IP address
+3. `AnalyzerHostName` - the reporting system
+4. `AgentGUID` - the reporting agent
+
+A device that is found in ePO but has no registered user stops the search, so no user is taken
+from an unrelated device. `UserName` and `IPAddress` are always fetched for this, even when they
+are not in `system_columns`. `LoggedOnUserSource` in Additional Data shows which device was used,
+marks fallbacks (e.g. `AnalyzerHostName SRV02 (fallback: TargetHostName 10.1.2.3 not found in
+ePO)`) and says why no user was found. Several users with the same domain are written as one domain plus the user names.
 
 Events with two different real users are left unchanged. The original `SourceUserName`,
 `TargetUserName`, `LoggedOnUserName` and `UserNameRule` (what was done) are kept in

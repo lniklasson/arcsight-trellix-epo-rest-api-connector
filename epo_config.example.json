@@ -61,8 +61,11 @@
   "_normalize_users": "true = the real user -> destinationUserName, the system account (SYSTEM, NT AUTHORITY\\...) -> sourceUserName. Two different real users are left as they are",
   "normalize_users": true,
 
-  "_use_logged_on_user": "true = events without a real user get the logged-on user of the system (needs \"UserName\" in system_columns)",
+  "_use_logged_on_user": "true = events without a real user (only SYSTEM, NT AUTHORITY\\... or nothing) get the users registered on the device of the event",
   "use_logged_on_user": true,
+
+  "_user_lookup_order": "Where the device of an event without a real user is looked up, in this order: TargetHostName (name or IP), TargetIPV4, AnalyzerHostName, AgentGUID. A device found in ePO without a registered user stops the search",
+  "user_lookup_order": ["TargetHostName", "TargetIPV4", "AnalyzerHostName", "AgentGUID"],
 
   "_split_domain": "true = DOMAIN\\user is split: DOMAIN -> sourceNtDomain/destinationNtDomain, user -> sourceUserName/destinationUserName. System accounts (NT AUTHORITY\\SYSTEM ...) are not split",
   "split_domain": true,

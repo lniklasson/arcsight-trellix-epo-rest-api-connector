@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.18.0
+#  Version  : 1.19.0
 #  Date     : 2026-12-03
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,14 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.19.0 2026-12-03  SYSTEM (or another system account) as the only user always triggers the
+#                     lookup of the users registered on the device: UserName is fetched even
+#                     when it is missing from system_columns, and the device is looked up in
+#                     the order of user_lookup_order (default TargetHostName, TargetIPV4,
+#                     AnalyzerHostName, AgentGUID): by system name and by IP address
+#                     (EPOComputerProperties.IPAddress). When the target device is found in ePO
+#                     but has no registered user, the lookup stops there (no user from another
+#                     device). LoggedOnUserSource tells which device was used, or why none.
 #  1.18.0 2026-12-03  Events without a real user (e.g. Adaptive Threat Protection Block with
 #                     user "system") get the users registered on the system in
 #                     TargetHostName ("Threat Target Host Name"), looked up by system name
@@ -156,7 +164,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -239,6 +247,11 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     # true: when an event has no real user, the logged-on user of the system is used
     # (EPOComputerProperties.UserName, written as LoggedOnUserName)
     "use_logged_on_user": True,
+    # Where the device of the event is looked up, in this order: TargetHostName ("Threat
+    # Target Host Name", system name or IP), TargetIPV4, AnalyzerHostName (the reporting
+    # system), AgentGUID (the reporting agent). When a device is found in ePO but has no
+    # registered user, the lookup stops (no user is taken from another device).
+    "user_lookup_order": ["TargetHostName", "TargetIPV4", "AnalyzerHostName", "AgentGUID"],
     # Account names treated as system accounts (case-insensitive, * and ? wildcards,
     # \ and / are equivalent: write NT AUTHORITY/* for NT AUTHORITY\SYSTEM etc.)
     # true: DOMAIN\user -> user in *UserName and DOMAIN in *NtDomain (not for system accounts)
@@ -613,6 +626,8 @@ def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
             from_dst = "LoggedOnUserName({})".format(ev.get("LoggedOnUserSource", "?"))
         else:
             out_dst, from_dst = dst, "TargetUserName" if dst else None
+            if ev.get("LoggedOnUserSource", "").startswith("none found"):
+                from_dst = "{} ({})".format(from_dst or "-", ev["LoggedOnUserSource"])
         if is_system_user(src, patterns):
             out_src, from_src = src, "SourceUserName"
         elif is_system_user(dst, patterns) and out_dst != dst:
@@ -668,6 +683,10 @@ class Enricher:
         self.static = {}          # type: Dict[str, Any]
         self.systems = {}         # type: Dict[str, Dict[str, Any]]   (by AgentGUID)
         self.users_by_host = {}   # type: Dict[str, str]              (system name -> users)
+        self.hosts_known = set()  # type: set                         (all system names in ePO)
+        self.users_by_ip = {}     # type: Dict[str, str]              (IP address -> users)
+        self.ips_known = set()    # type: set
+        self.internal_cols = []   # type: List[str]                   (fetched only for the lookup)
         self.with_node_name = True
         self.event_names = {}     # type: Dict[str, str]
         self.system_cols_ok = []  # type: List[str]
@@ -679,7 +698,8 @@ class Enricher:
             return
         self.loaded = True
         self._load_static()
-        if as_bool(self.cfg.get("enrich_systems", True)) and self.cfg.get("system_columns"):
+        if as_bool(self.cfg.get("enrich_systems", True)) and (
+                self.cfg.get("system_columns") or as_bool_safe(self.cfg.get("use_logged_on_user", True))):
             self._load_systems()
         else:
             self.status["systems"] = "disabled in config"
@@ -715,6 +735,13 @@ class Enricher:
 
     def _load_systems(self) -> None:
         cols = list(self.cfg["system_columns"])
+        self.internal_cols = []
+        if as_bool_safe(self.cfg.get("use_logged_on_user", True)):
+            for c in ("UserName", "IPAddress"):    # needed to find the user of the device
+                if c not in cols:
+                    cols.append(c)
+                    if c != "UserName":
+                        self.internal_cols.append(c)
         try:
             rows = self._systems_query(cols)
         except Exception as exc:  # noqa: BLE001
@@ -747,10 +774,17 @@ class Enricher:
             guid = str(r.get("EPOLeafNode.AgentGUID") or "").strip().lower()
             if not guid:
                 continue
-            vals = {SYSTEM_COLUMN_RENAME.get(c, c): r.get("EPOComputerProperties." + c) for c in cols}
+            vals = {SYSTEM_COLUMN_RENAME.get(c, c): r.get("EPOComputerProperties." + c)
+                    for c in cols if c not in self.internal_cols}
             self.systems[guid] = {k: v for k, v in vals.items() if not is_empty_value(v)}
         for r in rows:                   # system name -> registered users (for TargetHostName)
             users = r.get("EPOComputerProperties.UserName")
+            self.hosts_known.update(host_keys(r.get("EPOLeafNode.NodeName")))
+            ip = str(r.get("EPOComputerProperties.IPAddress") or "").strip()
+            if ip and not is_empty_value(ip):
+                self.ips_known.add(ip)
+                if not is_empty_value(users) and ip not in self.users_by_ip:
+                    self.users_by_ip[ip] = str(users).strip()
             for name in host_keys(r.get("EPOLeafNode.NodeName")):
                 if not is_empty_value(users) and name not in self.users_by_host:
                     self.users_by_host[name] = str(users).strip()
@@ -781,24 +815,66 @@ class Enricher:
         log.info("Event descriptions: %s", self.status["event_names"])
 
     # -- applying ------------------------------------------------------------------
+    def _lookup_device_users(self, ev: dict, pre: str, guid: str) -> None:
+        """Sets LoggedOnUserName/LoggedOnUserSource from the first device in user_lookup_order
+        that is found in ePO. A device that is found but has no registered (real) user stops
+        the search, so users are never taken from an unrelated device."""
+        patterns = self.cfg["_user_patterns"]
+
+        def has_real(users: Any) -> bool:
+            return not is_empty_value(users) and any(
+                u.strip() and not is_system_user(u.strip(), patterns) for u in str(users).split(","))
+
+        misses = []
+        for source in self.cfg.get("user_lookup_order") or []:
+            if source == "AgentGUID":
+                if not guid or guid not in self.systems:
+                    misses.append("AgentGUID not found in ePO" if guid else "no AgentGUID")
+                    continue
+                found, users, label = True, self.systems[guid].get("LoggedOnUserName"), "AgentGUID"
+            else:
+                value = ev.get(pre + source)
+                if is_empty_value(value):
+                    misses.append("no " + source)
+                    continue
+                value = str(value).strip()
+                label = "{} {}".format(source, value)
+                keys = host_keys(value)
+                if source == "TargetIPV4" and not self.ips_known:
+                    misses.append(label + " cannot be checked (no IPAddress from ePO)")
+                    continue
+                if value in self.ips_known or value in self.users_by_ip:
+                    found, users = True, self.users_by_ip.get(value)
+                elif source != "TargetIPV4" and any(k in self.hosts_known for k in keys):
+                    found = True
+                    users = next((self.users_by_host[k] for k in keys if k in self.users_by_host), None)
+                else:
+                    found, users = False, None
+                if not found:
+                    misses.append(label + " not found in ePO")
+                    continue
+            if has_real(users):
+                ev["LoggedOnUserName"] = users
+                # a fallback device is marked with why the earlier ones were not used
+                ev["LoggedOnUserSource"] = label + (" (fallback: {})".format("; ".join(misses))
+                                                    if any(not m.startswith("no ") for m in misses) else "")
+                return
+            misses.append(label + " has no registered user")
+            break                        # the device was identified: do not use another device
+        if misses:
+            ev["LoggedOnUserSource"] = "none found: " + "; ".join(misses)
+
     def apply(self, ev: dict, strip: bool) -> dict:
         pre = "" if strip else "EPOEvents."
         for k, v in self.static.items():
             ev.setdefault(k, v)
         guid = str(ev.get(pre + "AgentGUID") or "").strip().lower()
-        # Users registered on the system the threat targeted ("Threat Target Host Name");
-        # the reporting agent's own system is only used when TargetHostName is empty
-        target_host = ev.get(pre + "TargetHostName")
-        if "LoggedOnUserName" not in ev:
-            if not is_empty_value(target_host):
-                for name in host_keys(target_host):
-                    if name in self.users_by_host:
-                        ev["LoggedOnUserName"] = self.users_by_host[name]
-                        ev["LoggedOnUserSource"] = "TargetHostName {}".format(target_host)
-                        break
-            elif guid and self.systems.get(guid, {}).get("LoggedOnUserName"):
-                ev["LoggedOnUserName"] = self.systems[guid]["LoggedOnUserName"]
-                ev["LoggedOnUserSource"] = "AgentGUID"
+        # Users registered on the device of the event - only when the event has no real user
+        if "LoggedOnUserName" not in ev and as_bool_safe(self.cfg.get("use_logged_on_user", True)):
+            patterns = self.cfg["_user_patterns"]
+            if not any(not is_empty_value(ev.get(pre + k)) and not is_system_user(ev.get(pre + k), patterns)
+                       for k in ("SourceUserName", "TargetUserName")):
+                self._lookup_device_users(ev, pre, guid)
         if guid and guid in self.systems:
             for k, v in self.systems[guid].items():
                 if k != "LoggedOnUserName" and not is_empty_value(v):
@@ -1691,9 +1767,13 @@ def verify_config_file(target: Optional[str]) -> bool:
             say("OK", "system_user_patterns", "{} pattern(s)".format(len(pats)))
     except ValueError as exc:
         say("ERROR", "system_user_patterns", str(exc))
-    if as_bool_safe(cfg.get("use_logged_on_user")) and "UserName" not in (cfg.get("system_columns") or []):
-        say("WARN", "use_logged_on_user", "true, but \"UserName\" is not in system_columns - "
-            "the logged-on user cannot be looked up")
+    order = cfg.get("user_lookup_order")
+    allowed = ("TargetHostName", "TargetIPV4", "AnalyzerHostName", "AgentGUID")
+    if not isinstance(order, list) or not order or any(o not in allowed for o in order):
+        say("ERROR", "user_lookup_order", "must be a list with one or more of {} (got {!r})".format(
+            ", ".join(allowed), order))
+    elif given("user_lookup_order"):
+        say("OK", "user_lookup_order", ", ".join(order))
 
     # --- log file
     try:
@@ -1979,6 +2059,11 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         cfg["start_index"] = parse_start_index(cfg["start_index"])
         cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
         as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"]); as_bool(cfg["split_domain"])
+        if not isinstance(cfg["user_lookup_order"], list) or not cfg["user_lookup_order"] or any(
+                o not in ("TargetHostName", "TargetIPV4", "AnalyzerHostName", "AgentGUID")
+                for o in cfg["user_lookup_order"]):
+            raise ValueError("user_lookup_order must be a list with TargetHostName, TargetIPV4, "
+                             "AnalyzerHostName and/or AgentGUID (got {!r})".format(cfg["user_lookup_order"]))
     except ValueError as exc:
         log.error("Config: %s", exc)
         sys.exit(2)
