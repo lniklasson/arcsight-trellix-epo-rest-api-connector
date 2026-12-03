@@ -30,7 +30,8 @@
   "system_columns": ["SystemSerialNumber", "EmailAddress", "PlatformID", "SystemManufacturer", "SystemModel", "UserName"],
   "normalize_users": true,
   "use_logged_on_user": true,
-  "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
+  "split_domain": true,
+  "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT INSTANS/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
   "enrich_event_names": true,
   "event_desc_language": "0409",
 

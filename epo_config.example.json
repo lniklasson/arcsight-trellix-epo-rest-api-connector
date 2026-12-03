@@ -64,8 +64,11 @@
   "_use_logged_on_user": "true = events without a real user get the logged-on user of the system (needs \"UserName\" in system_columns)",
   "use_logged_on_user": true,
 
+  "_split_domain": "true = DOMAIN\\user is split: DOMAIN -> sourceNtDomain/destinationNtDomain, user -> sourceUserName/destinationUserName. System accounts (NT AUTHORITY\\SYSTEM ...) are not split",
+  "split_domain": true,
+
   "_system_user_patterns": "Account names treated as system accounts. Case-insensitive, * and ? wildcards, / and \\ are equivalent",
-  "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
+  "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT INSTANS/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
 
   "_enrich_event_names": "Fetch the event description per ThreatEventID -> Name. 0409 = English",
   "enrich_event_names": true,

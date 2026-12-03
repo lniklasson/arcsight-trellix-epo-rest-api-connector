@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.16.0
+#  Version  : 1.17.0
 #  Date     : 2026-12-03
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,11 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.17.0 2026-12-03  DOMAIN\user is split: the user part stays in Effective*UserName and the
+#                     domain goes to EffectiveSourceNtDomain/EffectiveTargetNtDomain
+#                     (-> sourceNtDomain/destinationNtDomain). System accounts such as
+#                     NT AUTHORITY\SYSTEM or NT INSTANS\SYSTEM are not split. Setting
+#                     split_domain (default true). "NT INSTANS/*" added to the system accounts.
 #  1.16.0 2026-12-03  User normalization: EffectiveTargetUserName gets the real user and
 #                     EffectiveSourceUserName the system account (SYSTEM, NT AUTHORITY\...),
 #                     instead of the real user in SourceUserName and SYSTEM in TargetUserName.
@@ -144,7 +149,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -229,7 +234,9 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "use_logged_on_user": True,
     # Account names treated as system accounts (case-insensitive, * and ? wildcards,
     # \ and / are equivalent: write NT AUTHORITY/* for NT AUTHORITY\SYSTEM etc.)
-    "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT-MYNDIGHET/*",
+    # true: DOMAIN\user -> user in *UserName and DOMAIN in *NtDomain (not for system accounts)
+    "split_domain": True,
+    "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT INSTANS/*", "NT-MYNDIGHET/*",
                              "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*",
                              "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE",
                              "root", "N/A", "unknown", "-", "*$"],
@@ -598,6 +605,25 @@ def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
     return ev
 
 
+def split_user_domains(ev: dict, cfg: dict) -> dict:
+    """DOMAIN\\user in EffectiveSourceUserName/EffectiveTargetUserName -> user stays in the
+    *UserName field, DOMAIN goes to EffectiveSourceNtDomain/EffectiveTargetNtDomain.
+    System accounts (NT AUTHORITY\\SYSTEM, NT INSTANS\\SYSTEM ...) are left whole, because the
+    part before the backslash is not a domain there."""
+    patterns = cfg["_user_patterns"]
+    for side in ("Source", "Target"):
+        key = "Effective{}UserName".format(side)
+        val = ev.get(key)
+        if is_empty_value(val) or "\\" not in str(val) or is_system_user(val, patterns):
+            continue
+        domain, user = str(val).split("\\", 1)
+        domain, user = domain.strip(), user.strip()
+        if domain and user:
+            ev[key] = user
+            ev["Effective{}NtDomain".format(side)] = domain
+    return ev
+
+
 class Enricher:
     """Adds fields that do not exist in EPOEvents:
        * the ePO server: ServerHostName, ServerIPAddress, LoadBalanceHttpPort (from config/DNS)
@@ -792,6 +818,8 @@ def prepare_events(rows: List[dict], cfg: dict, enricher: "Enricher", cursor: in
                              ("TargetUserName", "EffectiveTargetUserName")):
                 if not is_empty_value(e.get(pre + raw)):
                     e[eff] = e[pre + raw]
+    if as_bool(cfg.get("split_domain", True)):
+        unique = [split_user_domains(e, cfg) for e in unique]
     if log.isEnabledFor(logging.DEBUG):
         log.debug("First row enriched:   %s", short(json.dumps(unique[0], ensure_ascii=False)))
     return unique
@@ -1592,7 +1620,7 @@ def verify_config_file(target: Optional[str]) -> bool:
         say("WARN", "lock file", "{} exists ({} s old) - a run is in progress or was killed".format(lock, age))
 
     # --- user names
-    for key in ("normalize_users", "use_logged_on_user"):
+    for key in ("normalize_users", "use_logged_on_user", "split_domain"):
         try:
             as_bool(cfg[key])
             if given(key):
@@ -1892,7 +1920,7 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     try:
         cfg["start_index"] = parse_start_index(cfg["start_index"])
         cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
-        as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"])
+        as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"]); as_bool(cfg["split_domain"])
     except ValueError as exc:
         log.error("Config: %s", exc)
         sys.exit(2)

@@ -106,6 +106,11 @@ The script therefore sets two extra fields that the parser maps:
 | `destinationUserName` | the real user: from `TargetUserName`, `SourceUserName`, or the logged-on user of the system (`EPOComputerProperties.UserName`) when the event has none |
 | `sourceUserName` | the system/process account (`SYSTEM`, `NT AUTHORITY\SYSTEM`, ...) |
 
+An account in the form `DOMAIN\user` is split: `DOMAIN` goes to `sourceNtDomain` /
+`destinationNtDomain` and `user` to `sourceUserName` / `destinationUserName` (`split_domain`).
+System accounts such as `NT AUTHORITY\SYSTEM` or `NT INSTANS\SYSTEM` are not split, since the
+part before the backslash is not a domain there.
+
 Events with two different real users are left unchanged. The original `SourceUserName`,
 `TargetUserName`, `LoggedOnUserName` and `UserNameRule` (what was done) are kept in
 Additional Data. Settings: `normalize_users`, `use_logged_on_user` (needs `"UserName"` in
