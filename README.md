@@ -103,13 +103,18 @@ The script therefore sets two extra fields that the parser maps:
 
 | CEF field | Value |
 |---|---|
-| `destinationUserName` | the real user: from `TargetUserName`, `SourceUserName`, or the logged-on user of the system (`EPOComputerProperties.UserName`) when the event has none |
+| `destinationUserName` | the real user: from `TargetUserName` or `SourceUserName`; when the event has no real user (e.g. Adaptive Threat Protection Block with user `system`), all users registered on the system in `TargetHostName` ("Threat Target Host Name", `EPOComputerProperties.UserName`), comma-separated |
 | `sourceUserName` | the system/process account (`SYSTEM`, `NT AUTHORITY\SYSTEM`, ...) |
 
 An account in the form `DOMAIN\user` is split: `DOMAIN` goes to `sourceNtDomain` /
 `destinationNtDomain` and `user` to `sourceUserName` / `destinationUserName` (`split_domain`).
 System accounts such as `NT AUTHORITY\SYSTEM` or `NT INSTANS\SYSTEM` are not split, since the
 part before the backslash is not a domain there.
+
+The system in `TargetHostName` is found by its ePO system name (`EPOLeafNode.NodeName`, also
+when the event has an FQDN). The reporting agent's own system is only used when
+`TargetHostName` is empty. `LoggedOnUserSource` in Additional Data shows which system the users
+came from. Several users with the same domain are written as one domain plus the user names.
 
 Events with two different real users are left unchanged. The original `SourceUserName`,
 `TargetUserName`, `LoggedOnUserName` and `UserNameRule` (what was done) are kept in

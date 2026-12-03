@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.17.0
+#  Version  : 1.18.0
 #  Date     : 2026-12-03
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,13 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.18.0 2026-12-03  Events without a real user (e.g. Adaptive Threat Protection Block with
+#                     user "system") get the users registered on the system in
+#                     TargetHostName ("Threat Target Host Name"), looked up by system name
+#                     (EPOLeafNode.NodeName); all users are written to destinationUserName.
+#                     The reporting agent's system is only used when TargetHostName is empty.
+#                     LoggedOnUserSource records where the users came from. Several users
+#                     with the same domain are split into one domain + the user names.
 #  1.17.0 2026-12-03  DOMAIN\user is split: the user part stays in Effective*UserName and the
 #                     domain goes to EffectiveSourceNtDomain/EffectiveTargetNtDomain
 #                     (-> sourceNtDomain/destinationNtDomain). System accounts such as
@@ -149,7 +156,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.17.0"
+__version__ = "1.18.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -538,6 +545,18 @@ def dat_number(val: Any) -> Any:
     return int(m.group(1)) if m else None
 
 
+def host_keys(name: Any) -> List[str]:
+    """Lookup keys for a system name: 'PC01.dom.local' -> ['pc01.dom.local', 'pc01'];
+    'DOM\\PC01' -> ['pc01']. Case-insensitive."""
+    if is_empty_value(name):
+        return []
+    n = str(name).strip().lower().replace("/", "\\").split("\\")[-1]
+    keys = [n]
+    if "." in n and not n.replace(".", "").isdigit():    # not an IP address
+        keys.append(n.split(".", 1)[0])
+    return keys
+
+
 # System-property columns written under another name (avoids confusion with the event's users)
 SYSTEM_COLUMN_RENAME = {"UserName": "LoggedOnUserName"}
 
@@ -569,11 +588,15 @@ def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
     src, dst = ev.get(pre + "SourceUserName"), ev.get(pre + "TargetUserName")
     src = None if is_empty_value(src) else str(src).strip()
     dst = None if is_empty_value(dst) else str(dst).strip()
-    logged_on = ev.get("LoggedOnUserName")
-    if not is_empty_value(logged_on) and as_bool(cfg.get("use_logged_on_user", True)):
-        logged_on = str(logged_on).split(",")[0].strip() or None    # ePO may list several users
-    else:
-        logged_on = None
+    logged_on = None
+    if as_bool(cfg.get("use_logged_on_user", True)):
+        # ePO may list several users ("DOM\\alice,DOM\\bob"): keep all real ones, in order
+        users = []
+        for u in str(ev.get("LoggedOnUserName") or "").split(","):
+            u = u.strip()
+            if u and not is_empty_value(u) and not is_system_user(u, patterns) and u not in users:
+                users.append(u)
+        logged_on = ", ".join(users) or None
 
     def real(u: Optional[str]) -> bool:
         return u is not None and not is_system_user(u, patterns)
@@ -585,8 +608,9 @@ def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
             out_dst, from_dst = dst, "TargetUserName"
         elif real(src):
             out_dst, from_dst = src, "SourceUserName"
-        elif real(logged_on):
-            out_dst, from_dst = logged_on, "LoggedOnUserName"
+        elif logged_on:
+            out_dst = logged_on
+            from_dst = "LoggedOnUserName({})".format(ev.get("LoggedOnUserSource", "?"))
         else:
             out_dst, from_dst = dst, "TargetUserName" if dst else None
         if is_system_user(src, patterns):
@@ -608,19 +632,24 @@ def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
 def split_user_domains(ev: dict, cfg: dict) -> dict:
     """DOMAIN\\user in EffectiveSourceUserName/EffectiveTargetUserName -> user stays in the
     *UserName field, DOMAIN goes to EffectiveSourceNtDomain/EffectiveTargetNtDomain.
+    Several users ("DOM\\a, DOM\\b") are split only when they all have the same domain.
     System accounts (NT AUTHORITY\\SYSTEM, NT INSTANS\\SYSTEM ...) are left whole, because the
     part before the backslash is not a domain there."""
     patterns = cfg["_user_patterns"]
     for side in ("Source", "Target"):
         key = "Effective{}UserName".format(side)
         val = ev.get(key)
-        if is_empty_value(val) or "\\" not in str(val) or is_system_user(val, patterns):
+        if is_empty_value(val) or "\\" not in str(val):
             continue
-        domain, user = str(val).split("\\", 1)
-        domain, user = domain.strip(), user.strip()
-        if domain and user:
-            ev[key] = user
-            ev["Effective{}NtDomain".format(side)] = domain
+        parts = [u.strip() for u in str(val).split(",") if u.strip()]
+        if any(is_system_user(u, patterns) or "\\" not in u for u in parts):
+            continue                     # system account or a user without domain: leave whole
+        split = [[x.strip() for x in u.split("\\", 1)] for u in parts]
+        domains = {d.lower() for d, _ in split}
+        if len(domains) != 1 or not all(d and u for d, u in split):
+            continue                     # several users from different domains: leave whole
+        ev[key] = ", ".join(u for _, u in split)
+        ev["Effective{}NtDomain".format(side)] = split[0][0]
     return ev
 
 
@@ -637,7 +666,9 @@ class Enricher:
         self.cfg, self.client = cfg, client
         self.loaded = False
         self.static = {}          # type: Dict[str, Any]
-        self.systems = {}         # type: Dict[str, Dict[str, Any]]
+        self.systems = {}         # type: Dict[str, Dict[str, Any]]   (by AgentGUID)
+        self.users_by_host = {}   # type: Dict[str, str]              (system name -> users)
+        self.with_node_name = True
         self.event_names = {}     # type: Dict[str, str]
         self.system_cols_ok = []  # type: List[str]
         self.status = {}          # type: Dict[str, str]
@@ -677,7 +708,8 @@ class Enricher:
         log.debug("ePO server fields: %s", self.static)
 
     def _systems_query(self, cols: List[str]) -> List[dict]:
-        sel = " ".join(["EPOLeafNode.AgentGUID"] + ["EPOComputerProperties." + c for c in cols])
+        base = ["EPOLeafNode.AgentGUID"] + (["EPOLeafNode.NodeName"] if self.with_node_name else [])
+        sel = " ".join(base + ["EPOComputerProperties." + c for c in cols])
         return self.client.query({"target": "EPOLeafNode", "select": "(select {})".format(sel),
                                   ":output": "json"})
 
@@ -687,6 +719,12 @@ class Enricher:
             rows = self._systems_query(cols)
         except Exception as exc:  # noqa: BLE001
             log.debug("Systems lookup with all columns failed (%s), testing column by column", exc)
+            try:
+                self._systems_query([])
+            except Exception as exc_n:  # noqa: BLE001
+                self.with_node_name = False
+                log.warning("EPOLeafNode.NodeName cannot be fetched (%s); users cannot be looked up "
+                            "by TargetHostName, only by AgentGUID", short(exc_n, 200))
             ok_cols = []
             for col in cols:
                 try:
@@ -710,9 +748,16 @@ class Enricher:
             if not guid:
                 continue
             vals = {SYSTEM_COLUMN_RENAME.get(c, c): r.get("EPOComputerProperties." + c) for c in cols}
-            self.systems[guid] = {k: v for k, v in vals.items() if v not in (None, "")}
+            self.systems[guid] = {k: v for k, v in vals.items() if not is_empty_value(v)}
+        for r in rows:                   # system name -> registered users (for TargetHostName)
+            users = r.get("EPOComputerProperties.UserName")
+            for name in host_keys(r.get("EPOLeafNode.NodeName")):
+                if not is_empty_value(users) and name not in self.users_by_host:
+                    self.users_by_host[name] = str(users).strip()
         self.system_cols_ok = cols
-        self.status["systems"] = "{} systems, columns: {}".format(len(self.systems), ", ".join(cols))
+        self.status["systems"] = "{} systems, columns: {}{}".format(
+            len(self.systems), ", ".join(cols),
+            "" if self.with_node_name else " (no NodeName: no lookup by TargetHostName)")
         log.info("Systems lookup: %s", self.status["systems"])
 
     def _load_event_names(self) -> None:
@@ -741,9 +786,22 @@ class Enricher:
         for k, v in self.static.items():
             ev.setdefault(k, v)
         guid = str(ev.get(pre + "AgentGUID") or "").strip().lower()
+        # Users registered on the system the threat targeted ("Threat Target Host Name");
+        # the reporting agent's own system is only used when TargetHostName is empty
+        target_host = ev.get(pre + "TargetHostName")
+        if "LoggedOnUserName" not in ev:
+            if not is_empty_value(target_host):
+                for name in host_keys(target_host):
+                    if name in self.users_by_host:
+                        ev["LoggedOnUserName"] = self.users_by_host[name]
+                        ev["LoggedOnUserSource"] = "TargetHostName {}".format(target_host)
+                        break
+            elif guid and self.systems.get(guid, {}).get("LoggedOnUserName"):
+                ev["LoggedOnUserName"] = self.systems[guid]["LoggedOnUserName"]
+                ev["LoggedOnUserSource"] = "AgentGUID"
         if guid and guid in self.systems:
             for k, v in self.systems[guid].items():
-                if not is_empty_value(v):
+                if k != "LoggedOnUserName" and not is_empty_value(v):
                     ev.setdefault(k, v)
         eid = ev.get(pre + "ThreatEventID")
         if eid not in (None, "") and str(eid) in self.event_names:
