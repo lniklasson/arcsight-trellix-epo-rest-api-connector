@@ -77,6 +77,9 @@
   "enrich_event_names": true,
   "event_desc_language": "0409",
 
+  "_product_names": "Product code in Analyzer (prefix) -> product name in deviceCustomString3, as the ePO SmartConnector writes it. Longest prefix wins. No match = AnalyzerName. Your list replaces the default list",
+  "product_names": {"ENDP_AM": "Endpoint Security Threat Prevention", "ENDP_FW": "Endpoint Security Firewall", "ENDP_WP": "Endpoint Security Web Control", "ENDP_ATP": "Endpoint Security Adaptive Threat Protection", "ENDP_GS": "Endpoint Security Platform"},
+
   "_log_file": "Log file. Empty = epo_fetch_events.log in the same directory as the script",
   "log_file": "",
 

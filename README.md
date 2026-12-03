@@ -95,6 +95,14 @@ inspect them. The files get the suffix `_fetchid.json`. They are written to `out
 
 AutoIDs that do not exist in ePO are reported as a warning. Exit code 1 if none was found.
 
+## Product name (deviceCustomString3)
+
+Like the ePO SmartConnector, `deviceCustomString3` gets the product name derived from the
+product code in `Analyzer`, e.g. `ENDP_AM_1070` → `Endpoint Security Threat Prevention`
+instead of `Trellix Endpoint Security`. The table is `product_names` in the config (product
+code prefix → name, longest prefix wins); without a match `AnalyzerName` is used. A
+`product_names` in your config replaces the whole default table.
+
 ## User names
 
 ePO often stores the real user in `SourceUserName` and `SYSTEM` / `NT AUTHORITY\SYSTEM` in

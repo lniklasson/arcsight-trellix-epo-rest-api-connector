@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.19.0
+#  Version  : 1.20.0
 #  Date     : 2026-12-03
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,10 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.20.0 2026-12-03  CatalogProductName (-> deviceCustomString3) is set from the product code in
+#                     Analyzer, like the OpenText ePO SmartConnector: e.g. ENDP_AM_1070 ->
+#                     "Endpoint Security Threat Prevention". Table in product_names (product
+#                     code prefix -> name, longest prefix wins); AnalyzerName when no match.
 #  1.19.0 2026-12-03  SYSTEM (or another system account) as the only user always triggers the
 #                     lookup of the users registered on the device: UserName is fetched even
 #                     when it is missing from system_columns, and the device is looked up in
@@ -164,7 +168,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.19.0"
+__version__ = "1.20.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -263,6 +267,16 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     # Event description ("Name") looked up per ThreatEventID -> CEF name
     "enrich_event_names": True,
     "event_desc_language": "0409",   # 0409 = English
+    # Product code in Analyzer -> product name for CatalogProductName (deviceCustomString3), as the
+    # ePO SmartConnector writes it. The longest matching prefix wins (case-insensitive); without
+    # a match the parser uses AnalyzerName.
+    "product_names": {
+        "ENDP_AM": "Endpoint Security Threat Prevention",
+        "ENDP_FW": "Endpoint Security Firewall",
+        "ENDP_WP": "Endpoint Security Web Control",
+        "ENDP_ATP": "Endpoint Security Adaptive Threat Protection",
+        "ENDP_GS": "Endpoint Security Platform",
+    },
     # --- Log file ------------------------------------------------------------------------
     "log_file": "",              # empty = epo_fetch_events.log in the script's directory
     "log_level": "INFO",         # DEBUG, INFO, WARNING or ERROR (--debug always logs DEBUG)
@@ -550,6 +564,20 @@ class EpoClient:
         log.debug("Response parsed: %d rows%s", len(data),
                   ", columns: " + ", ".join(data[0].keys()) if data and isinstance(data[0], dict) else "")
         return data
+
+
+def product_name(code: Any, table: Dict[str, str]) -> Optional[str]:
+    """Product code (Analyzer, e.g. ENDP_AM_1070) -> product name from product_names.
+    The longest matching prefix wins, case-insensitive. None when nothing matches."""
+    if is_empty_value(code) or not isinstance(table, dict):
+        return None
+    c = str(code).strip().upper()
+    best = None
+    for prefix, name in table.items():
+        p = str(prefix).strip().upper()
+        if p and c.startswith(p) and not is_empty_value(name) and (best is None or len(p) > len(best[0])):
+            best = (p, str(name))
+    return best[1] if best else None
 
 
 def dat_number(val: Any) -> Any:
@@ -882,6 +910,9 @@ class Enricher:
         eid = ev.get(pre + "ThreatEventID")
         if eid not in (None, "") and str(eid) in self.event_names:
             ev.setdefault("Name", self.event_names[str(eid)])
+        product = product_name(ev.get(pre + "Analyzer"), self.cfg.get("product_names") or {})
+        if product:
+            ev.setdefault("CatalogProductName", product)
         num = dat_number(ev.get(pre + "AnalyzerDATVersion"))
         if num is not None:
             ev["AnalyzerDATVersionNum"] = num
@@ -1775,6 +1806,14 @@ def verify_config_file(target: Optional[str]) -> bool:
     elif given("user_lookup_order"):
         say("OK", "user_lookup_order", ", ".join(order))
 
+    # --- product names
+    pn = cfg.get("product_names")
+    if not isinstance(pn, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+                                           for k, v in pn.items()):
+        say("ERROR", "product_names", "must be an object {\"PRODUCT_CODE_PREFIX\": \"Product name\", ...}")
+    elif given("product_names"):
+        say("OK", "product_names", "{} product code(s)".format(len(pn)))
+
     # --- log file
     try:
         lst = log_settings(cfg)
@@ -2059,6 +2098,8 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         cfg["start_index"] = parse_start_index(cfg["start_index"])
         cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
         as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"]); as_bool(cfg["split_domain"])
+        if not isinstance(cfg["product_names"], dict):
+            raise ValueError("product_names must be an object {\"PRODUCT_CODE_PREFIX\": \"Product name\"}")
         if not isinstance(cfg["user_lookup_order"], list) or not cfg["user_lookup_order"] or any(
                 o not in ("TargetHostName", "TargetIPV4", "AnalyzerHostName", "AgentGUID")
                 for o in cfg["user_lookup_order"]):

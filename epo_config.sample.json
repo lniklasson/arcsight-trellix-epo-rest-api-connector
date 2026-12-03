@@ -35,6 +35,7 @@
   "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT INSTANS/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
   "enrich_event_names": true,
   "event_desc_language": "0409",
+  "product_names": {"ENDP_AM": "Endpoint Security Threat Prevention", "ENDP_FW": "Endpoint Security Firewall", "ENDP_WP": "Endpoint Security Web Control", "ENDP_ATP": "Endpoint Security Adaptive Threat Protection", "ENDP_GS": "Endpoint Security Platform"},
 
   "log_file": "",
   "log_level": "INFO",
