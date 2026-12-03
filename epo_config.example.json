@@ -56,7 +56,16 @@
 
   "_enrich_systems": "Fetch system properties per AgentGUID -> Old File ID/Name/Path/Permission/Type",
   "enrich_systems": true,
-  "system_columns": ["SystemSerialNumber", "EmailAddress", "PlatformID", "SystemManufacturer", "SystemModel"],
+  "system_columns": ["SystemSerialNumber", "EmailAddress", "PlatformID", "SystemManufacturer", "SystemModel", "UserName"],
+
+  "_normalize_users": "true = the real user -> destinationUserName, the system account (SYSTEM, NT AUTHORITY\\...) -> sourceUserName. Two different real users are left as they are",
+  "normalize_users": true,
+
+  "_use_logged_on_user": "true = events without a real user get the logged-on user of the system (needs \"UserName\" in system_columns)",
+  "use_logged_on_user": true,
+
+  "_system_user_patterns": "Account names treated as system accounts. Case-insensitive, * and ? wildcards, / and \\ are equivalent",
+  "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT-MYNDIGHET/*", "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*", "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE", "root", "N/A", "unknown", "-", "*$"],
 
   "_enrich_event_names": "Fetch the event description per ThreatEventID -> Name. 0409 = English",
   "enrich_event_names": true,

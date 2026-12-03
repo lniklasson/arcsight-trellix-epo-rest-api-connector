@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.15.0
-#  Date     : 2026-12-02
+#  Version  : 1.16.0
+#  Date     : 2026-12-03
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
 #  Purpose  : Incrementally fetches Trellix ePO threat events into JSON files
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.16.0 2026-12-03  User normalization: EffectiveTargetUserName gets the real user and
+#                     EffectiveSourceUserName the system account (SYSTEM, NT AUTHORITY\...),
+#                     instead of the real user in SourceUserName and SYSTEM in TargetUserName.
+#                     Events without a real user (e.g. Adaptive Threat Protection) get the
+#                     logged-on user of the system (EPOComputerProperties.UserName ->
+#                     LoggedOnUserName). UserNameRule records what was done. Settings:
+#                     normalize_users, use_logged_on_user, system_user_patterns.
 #  1.15.0 2026-12-02  Fields whose value is null, an empty string or the string "null"
 #                     are left out of the JSON files (omit_empty_values, default true).
 #                     The ArcSight parser treats a missing field as empty, so typed
@@ -119,6 +126,7 @@ import argparse
 import base64
 import binascii
 import difflib
+import fnmatch
 import getpass
 import ipaddress
 import json
@@ -136,7 +144,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -211,7 +219,20 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     # System properties looked up per AgentGUID (Systems table) -> oldFileId/Name/Path/Permission/Type
     "enrich_systems": True,
     "system_columns": ["SystemSerialNumber", "EmailAddress", "PlatformID",
-                       "SystemManufacturer", "SystemModel"],
+                       "SystemManufacturer", "SystemModel", "UserName"],
+    # --- User names ----------------------------------------------------------------------
+    # true: the real user -> EffectiveTargetUserName (duser), the system account ->
+    # EffectiveSourceUserName (suser). Two different real users are left as they are.
+    "normalize_users": True,
+    # true: when an event has no real user, the logged-on user of the system is used
+    # (EPOComputerProperties.UserName, written as LoggedOnUserName)
+    "use_logged_on_user": True,
+    # Account names treated as system accounts (case-insensitive, * and ? wildcards,
+    # \ and / are equivalent: write NT AUTHORITY/* for NT AUTHORITY\SYSTEM etc.)
+    "system_user_patterns": ["SYSTEM", "*/SYSTEM", "NT AUTHORITY/*", "NT-MYNDIGHET/*",
+                             "NT-AUTORITÄT/*", "AUTORITE NT/*", "AUTORITÉ NT/*",
+                             "LOCAL SERVICE", "NETWORK SERVICE", "LOCALSERVICE", "NETWORKSERVICE",
+                             "root", "N/A", "unknown", "-", "*$"],
     # Event description ("Name") looked up per ThreatEventID -> CEF name
     "enrich_event_names": True,
     "event_desc_language": "0409",   # 0409 = English
@@ -394,6 +415,13 @@ def normalize_epo_url(url: Any) -> str:
     return fixed.rstrip("/")
 
 
+def as_bool_safe(val: Any) -> bool:
+    try:
+        return as_bool(val)
+    except ValueError:
+        return False
+
+
 def tls_verify_setting(cfg: dict) -> Any:
     """Translates verify_tls/ca_cert into the requests 'verify' parameter:
         verify_tls=false              -> False (no verification, warning logged)
@@ -503,6 +531,73 @@ def dat_number(val: Any) -> Any:
     return int(m.group(1)) if m else None
 
 
+# System-property columns written under another name (avoids confusion with the event's users)
+SYSTEM_COLUMN_RENAME = {"UserName": "LoggedOnUserName"}
+
+
+def compile_user_patterns(patterns: Any) -> List[str]:
+    """Validates system_user_patterns: a list of non-empty strings. Returns them lower-cased
+    with \\ replaced by /. Raises ValueError."""
+    if not isinstance(patterns, list) or not all(isinstance(p, str) and p.strip() for p in patterns):
+        raise ValueError("system_user_patterns must be a list of account names/patterns, "
+                         "e.g. [\"SYSTEM\", \"NT AUTHORITY/*\"]")
+    return [p.strip().replace("\\", "/").lower() for p in patterns]
+
+
+def is_system_user(name: Any, patterns: List[str]) -> bool:
+    if is_empty_value(name):
+        return False
+    v = str(name).strip().replace("\\", "/").lower()
+    return any(fnmatch.fnmatchcase(v, p) for p in patterns)
+
+
+def resolve_users(ev: dict, cfg: dict, strip: bool) -> dict:
+    """Sets EffectiveSourceUserName (system/process account) and EffectiveTargetUserName
+    (real user) and UserNameRule describing the choice. The original fields are kept.
+      * both SourceUserName and TargetUserName are real (different) users -> unchanged
+      * otherwise: target = the real user from TargetUserName, SourceUserName or (if allowed)
+        LoggedOnUserName; source = the system account from SourceUserName/TargetUserName"""
+    pre = "" if strip else "EPOEvents."
+    patterns = cfg["_user_patterns"]
+    src, dst = ev.get(pre + "SourceUserName"), ev.get(pre + "TargetUserName")
+    src = None if is_empty_value(src) else str(src).strip()
+    dst = None if is_empty_value(dst) else str(dst).strip()
+    logged_on = ev.get("LoggedOnUserName")
+    if not is_empty_value(logged_on) and as_bool(cfg.get("use_logged_on_user", True)):
+        logged_on = str(logged_on).split(",")[0].strip() or None    # ePO may list several users
+    else:
+        logged_on = None
+
+    def real(u: Optional[str]) -> bool:
+        return u is not None and not is_system_user(u, patterns)
+
+    if real(src) and real(dst):
+        out_src, out_dst, rule = src, dst, "unchanged (two real users)"
+    else:
+        if real(dst):
+            out_dst, from_dst = dst, "TargetUserName"
+        elif real(src):
+            out_dst, from_dst = src, "SourceUserName"
+        elif real(logged_on):
+            out_dst, from_dst = logged_on, "LoggedOnUserName"
+        else:
+            out_dst, from_dst = dst, "TargetUserName" if dst else None
+        if is_system_user(src, patterns):
+            out_src, from_src = src, "SourceUserName"
+        elif is_system_user(dst, patterns) and out_dst != dst:
+            out_src, from_src = dst, "TargetUserName"
+        elif src is not None and src != out_dst:
+            out_src, from_src = src, "SourceUserName"
+        else:
+            out_src, from_src = None, None
+        rule = "source={} target={}".format(from_src or "-", from_dst or "-")
+    for key, val in (("EffectiveSourceUserName", out_src), ("EffectiveTargetUserName", out_dst)):
+        if val is not None:
+            ev[key] = val
+    ev["UserNameRule"] = rule
+    return ev
+
+
 class Enricher:
     """Adds fields that do not exist in EPOEvents:
        * the ePO server: ServerHostName, ServerIPAddress, LoadBalanceHttpPort (from config/DNS)
@@ -588,7 +683,7 @@ class Enricher:
             guid = str(r.get("EPOLeafNode.AgentGUID") or "").strip().lower()
             if not guid:
                 continue
-            vals = {c: r.get("EPOComputerProperties." + c) for c in cols}
+            vals = {SYSTEM_COLUMN_RENAME.get(c, c): r.get("EPOComputerProperties." + c) for c in cols}
             self.systems[guid] = {k: v for k, v in vals.items() if v not in (None, "")}
         self.system_cols_ok = cols
         self.status["systems"] = "{} systems, columns: {}".format(len(self.systems), ", ".join(cols))
@@ -688,6 +783,15 @@ def prepare_events(rows: List[dict], cfg: dict, enricher: "Enricher", cursor: in
         return unique
     enricher.load()                      # loaded only once there are events
     unique = [enricher.apply(e, cfg["strip_table_prefix"]) for e in unique]
+    if as_bool(cfg.get("normalize_users", True)):
+        unique = [resolve_users(e, cfg, cfg["strip_table_prefix"]) for e in unique]
+    else:                                # the parser reads Effective*: copy the originals
+        pre = "" if cfg["strip_table_prefix"] else "EPOEvents."
+        for e in unique:
+            for raw, eff in (("SourceUserName", "EffectiveSourceUserName"),
+                             ("TargetUserName", "EffectiveTargetUserName")):
+                if not is_empty_value(e.get(pre + raw)):
+                    e[eff] = e[pre + raw]
     if log.isEnabledFor(logging.DEBUG):
         log.debug("First row enriched:   %s", short(json.dumps(unique[0], ensure_ascii=False)))
     return unique
@@ -1487,6 +1591,24 @@ def verify_config_file(target: Optional[str]) -> bool:
         age = int(time.time() - lock.stat().st_mtime)
         say("WARN", "lock file", "{} exists ({} s old) - a run is in progress or was killed".format(lock, age))
 
+    # --- user names
+    for key in ("normalize_users", "use_logged_on_user"):
+        try:
+            as_bool(cfg[key])
+            if given(key):
+                say("OK", key, str(cfg[key]).lower())
+        except ValueError as exc:
+            say("ERROR", key, str(exc))
+    try:
+        pats = compile_user_patterns(cfg["system_user_patterns"])
+        if given("system_user_patterns"):
+            say("OK", "system_user_patterns", "{} pattern(s)".format(len(pats)))
+    except ValueError as exc:
+        say("ERROR", "system_user_patterns", str(exc))
+    if as_bool_safe(cfg.get("use_logged_on_user")) and "UserName" not in (cfg.get("system_columns") or []):
+        say("WARN", "use_logged_on_user", "true, but \"UserName\" is not in system_columns - "
+            "the logged-on user cannot be looked up")
+
     # --- log file
     try:
         lst = log_settings(cfg)
@@ -1769,6 +1891,8 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         cfg["output_dir"] = args.output_dir
     try:
         cfg["start_index"] = parse_start_index(cfg["start_index"])
+        cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
+        as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"])
     except ValueError as exc:
         log.error("Config: %s", exc)
         sys.exit(2)

@@ -95,6 +95,22 @@ inspect them. The files get the suffix `_fetchid.json`. They are written to `out
 
 AutoIDs that do not exist in ePO are reported as a warning. Exit code 1 if none was found.
 
+## User names
+
+ePO often stores the real user in `SourceUserName` and `SYSTEM` / `NT AUTHORITY\SYSTEM` in
+`TargetUserName`, and some event types (e.g. Adaptive Threat Protection) only have `SYSTEM`.
+The script therefore sets two extra fields that the parser maps:
+
+| CEF field | Value |
+|---|---|
+| `destinationUserName` | the real user: from `TargetUserName`, `SourceUserName`, or the logged-on user of the system (`EPOComputerProperties.UserName`) when the event has none |
+| `sourceUserName` | the system/process account (`SYSTEM`, `NT AUTHORITY\SYSTEM`, ...) |
+
+Events with two different real users are left unchanged. The original `SourceUserName`,
+`TargetUserName`, `LoggedOnUserName` and `UserNameRule` (what was done) are kept in
+Additional Data. Settings: `normalize_users`, `use_logged_on_user` (needs `"UserName"` in
+`system_columns`) and `system_user_patterns` (which names count as system accounts).
+
 ## Log file
 
 Every run writes short information to `epo_fetch_events.log` in the same directory as the
