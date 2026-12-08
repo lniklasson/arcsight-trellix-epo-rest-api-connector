@@ -16,6 +16,7 @@
 
   "output_dir": "/opt/trellix/epo_events",
   "state_file": "/opt/trellix/epo_state.json",
+  "lock_file": "",
 
   "timeout": 120,
   "max_retries": 6,

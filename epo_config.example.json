@@ -40,8 +40,11 @@
   "_output_dir": "Directory for the JSON files read by the ArcSight Folder Follower",
   "output_dir": "/opt/trellix/epo_events",
 
-  "_state_file": "File where the last fetched AutoID is stored",
+  "_state_file": "File where the last fetched AutoID is stored. A relative path is relative to the current directory - use an absolute path when running from cron",
   "state_file": "/opt/trellix/epo_state.json",
+
+  "_lock_file": "Lock file that prevents parallel runs. Empty = <state file name>.lock in the script's directory, e.g. epo_state.lock",
+  "lock_file": "",
 
   "_enrichment": "Fields from ArcSight's ePO mapping that do not exist in EPOEvents",
 

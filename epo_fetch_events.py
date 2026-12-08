@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.20.0
-#  Date     : 2026-12-03
+#  Version  : 1.21.0
+#  Date     : 2026-12-08
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
 #  Purpose  : Incrementally fetches Trellix ePO threat events into JSON files
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.21.0 2026-12-08  The lock file is created in the script's directory (named after the
+#                     state file, e.g. epo_state.lock) instead of next to the state file,
+#                     which for a relative state_file meant the current directory.
+#                     New setting lock_file to choose another path.
 #  1.20.0 2026-12-03  CatalogProductName (-> deviceCustomString3) is set from the product code in
 #                     Analyzer, like the OpenText ePO SmartConnector: e.g. ENDP_AM_1070 ->
 #                     "Endpoint Security Threat Prevention". Table in product_names (product
@@ -168,7 +172,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.20.0"
+__version__ = "1.21.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 log = logging.getLogger("epo_fetch")
@@ -234,6 +238,7 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "max_retries": 6,
     "max_pages": 0,              # 0 = unlimited per run
     "lock_stale_seconds": 6 * 3600,
+    "lock_file": "",             # empty = <state file name>.lock in the script's directory
     # --- Enrichment (according to ArcSight's ePO mapping) ------------------------------
     # The ePO server is added to every event: ServerHostName -> dvchost, ServerIPAddress -> dvc,
     # LoadBalanceHttpPort -> spt. Empty = host from epo_url, IP via DNS, port omitted.
@@ -330,6 +335,17 @@ def load_state(path: Path) -> Dict[str, Any]:
         return state
     log.debug("State file %s does not exist", path)
     return {}
+
+
+def lock_path(cfg: Dict[str, Any]) -> Path:
+    """The lock file: lock_file from the config, otherwise <state file name>.lock in the
+    directory of this script (not the current directory), e.g. epo_state.lock. Named after
+    the state file so that two configurations with different state files do not block
+    each other."""
+    explicit = str(cfg.get("lock_file") or "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path(__file__).resolve().parent / (Path(str(cfg["state_file"])).stem + ".lock")
 
 
 class Lock:
@@ -1779,7 +1795,11 @@ def verify_config_file(target: Optional[str]) -> bool:
                 say("WARN", "state_file", "{} has no last_auto_id".format(state_path))
         except ValueError as exc:
             say("ERROR", "state_file", "{} is not valid JSON ({}) - the next run fails".format(state_path, exc))
-    lock = state_path.with_suffix(".lock")
+    lock = lock_path(cfg)
+    if not lock.parent.is_dir() or not os.access(str(lock.parent), os.W_OK):
+        say("ERROR", "lock file", "{} cannot be created ({} is not writable)".format(lock, lock.parent))
+    elif given("lock_file"):
+        say("OK", "lock_file", str(lock))
     if lock.exists():
         age = int(time.time() - lock.stat().st_mtime)
         say("WARN", "lock file", "{} exists ({} s old) - a run is in progress or was killed".format(lock, age))
@@ -2152,8 +2172,9 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
             sys.exit(1)
         sys.exit(0 if found else 1)
 
-    lock_path = Path(cfg["state_file"]).with_suffix(".lock")
-    with Lock(lock_path, cfg["lock_stale_seconds"]):
+    lock = lock_path(cfg)
+    log.debug("Lock file: %s", lock)
+    with Lock(lock, cfg["lock_stale_seconds"]):
         try:
             run(cfg, password, args.start_index)
         except Exception:

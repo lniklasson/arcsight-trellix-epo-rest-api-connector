@@ -15,6 +15,7 @@ local JSON files, plus an **ArcSight JSON Folder Follower parser** that maps the
 - `core.executeQuery` against ePO with basic auth (`https://<epo>:8443/remote/`)
 - Incremental fetching: continues after the last fetched `EPOEvents.AutoID` (state file)
 - Pagination with `top N` + `AutoID > x`, retry/backoff on 429/5xx/network errors, lock file
+  (`<state file name>.lock` in the script's directory, or `lock_file`)
 - Atomic writes (`.json.part` → `.json`), so ArcSight never reads half-written files
 - Normalization: IPv4 (ePO integer → dotted notation), MAC (`00:11:22:AA:BB:CC`), ThreatHandled
 - Fields that are `null`, empty or `"null"` are left out of the JSON files (`omit_empty_values`),
