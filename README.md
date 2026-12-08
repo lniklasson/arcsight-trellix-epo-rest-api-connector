@@ -44,11 +44,20 @@ pip install requests            # Python 3.6: pip install "requests==2.27.1"
 Example cron entry (every 5 minutes):
 
 ```
-*/5 * * * * cd /opt/trellix && ./epo_fetch_events.py >> /var/log/epo_fetch.log 2>&1
+*/5 * * * * /opt/trellix/epo_fetch_events.py >/dev/null 2>&1      # logs to epo_fetch_events.log next to the script
 ```
 
 All values in `epo_config.sample.json` are placeholders (host names, IP, account and the
 password `ChangeMe!` encoded as base64) and must be replaced with your own.
+
+### Directories
+
+Everything is based on the directory where `epo_fetch_events.py` is located, not on the
+directory it is started from (important for cron): the config file is searched for there,
+and relative paths in the config (`output_dir`, `state_file`, `lock_file`, `log_file`,
+`ca_cert`) are relative to it. The log file and the lock file are created there by default.
+Paths typed on the command line (`--config`, `--output-dir`, `FILE`) are relative to the
+current directory; `--config` falls back to the script's directory.
 
 ## Options
 

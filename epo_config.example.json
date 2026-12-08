@@ -1,5 +1,5 @@
 {
-  "_info": "Config for epo_fetch_events.py. Keys starting with _ are comments. Backslashes must be doubled: DOMAIN\\user",
+  "_info": "Config for epo_fetch_events.py. Keys starting with _ are comments. Relative paths are relative to the script's directory. Backslashes must be doubled: DOMAIN\\user",
 
   "_epo_url": "Address of the ePO server incl. https:// and port (normally 8443), e.g. https://epo01.example.local:8443",
   "epo_url": "https://epo.example.local:8443",
@@ -37,10 +37,10 @@
   "_omit_empty_values": "true = leave out fields that are null, empty or \"null\" (recommended: the ArcSight parser logs errors for null in typed fields)",
   "omit_empty_values": true,
 
-  "_output_dir": "Directory for the JSON files read by the ArcSight Folder Follower",
+  "_output_dir": "Directory for the JSON files read by the ArcSight Folder Follower. A relative path is relative to the script's directory",
   "output_dir": "/opt/trellix/epo_events",
 
-  "_state_file": "File where the last fetched AutoID is stored. A relative path is relative to the current directory - use an absolute path when running from cron",
+  "_state_file": "File where the last fetched AutoID is stored. A relative path is relative to the script's directory",
   "state_file": "/opt/trellix/epo_state.json",
 
   "_lock_file": "Lock file that prevents parallel runs. Empty = <state file name>.lock in the script's directory, e.g. epo_state.lock",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.21.0
+#  Version  : 1.22.0
 #  Date     : 2026-12-08
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,13 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.22.0 2026-12-08  Everything is based on the script's directory, not the current directory:
+#                     relative paths in the config and the defaults (output_dir, state_file,
+#                     lock_file, log_file, ca_cert) are resolved against the script's directory,
+#                     the config file is only searched for there, and --create-config-file
+#                     writes there by default. Paths typed on the command line (--config,
+#                     --output-dir, FILE arguments) are relative to the current directory;
+#                     --config and --verify-config-file fall back to the script's directory.
 #  1.21.0 2026-12-08  The lock file is created in the script's directory (named after the
 #                     state file, e.g. epo_state.lock) instead of next to the state file,
 #                     which for a relative state_file meant the current directory.
@@ -144,9 +151,13 @@ Usage
   python epo_fetch_events.py --debug                  # show everything the script does
 
 Config: without --config, epo_config.json, epo_config.example.json or
-config.example.json is read (the first one found, next to the script or in the current
-directory). If none exists, the defaults in DEFAULT_CONFIG are used. Missing keys get
-their default value.
+config.example.json is read (the first one found in the script's directory). If none
+exists, the defaults in DEFAULT_CONFIG are used. Missing keys get their default value.
+
+Directories: everything is based on the script's directory, not on the directory the
+script is started from. Relative paths in the config (output_dir, state_file, lock_file,
+log_file, ca_cert) are relative to the script's directory. Paths typed on the command
+line (--config, --output-dir, FILE) are relative to the current directory.
 
 Requires: Python 3.6+ and requests  (pip install requests)
 """
@@ -172,8 +183,12 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.21.0"
+__version__ = "1.22.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
+
+# All relative paths in the config and all defaults are based on this directory
+SCRIPT_DIR = Path(__file__).resolve().parent
+PATH_KEYS = ("output_dir", "state_file", "lock_file", "log_file", "ca_cert")
 
 log = logging.getLogger("epo_fetch")
 # File-only logger for summaries of commands that print to the console (no duplicate on screen)
@@ -221,7 +236,7 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "password": "",              # DEPRECATED: plain text, supported for backward compatibility only
     "password_env": "EPO_PASSWORD",
     "verify_tls": True,          # true = verify the ePO certificate, false = do not verify (insecure)
-    "ca_cert": "",               # path to the CA file (.pem) that signed the ePO cert; empty = system CAs
+    "ca_cert": "",               # CA file (.pem) that signed the ePO cert; empty = system CAs
     # "events"   = target EPOEvents -> ALL threat events (recommended)
     # "extended" = target EPExtendedEvent -> also hashes/paths/rules, but ONLY events
     #              that have extended data (mainly Endpoint Security). Optionally run both
@@ -232,8 +247,9 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "extra_where": "",           # optional extra filter, ePO syntax, e.g. (eq EPOEvents.TenantId 1)
     "strip_table_prefix": True,  # "EPOEvents.ThreatName" -> "ThreatName" (required by the parser)
     "omit_empty_values": True,   # leave out fields that are null, "" or "null" (the parser fails on null)
-    "output_dir": "./epo_events",
-    "state_file": "./epo_state.json",
+    # Relative paths (here and in the config file) are relative to the script's directory
+    "output_dir": "epo_events",
+    "state_file": "epo_state.json",
     "timeout": 120,
     "max_retries": 6,
     "max_pages": 0,              # 0 = unlimited per run
@@ -337,6 +353,50 @@ def load_state(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def script_path(value: Any) -> str:
+    """A path from the config: ~ is expanded and a relative path is made relative to the
+    script's directory (not the current directory). Empty stays empty."""
+    v = str(value or "").strip()
+    if not v:
+        return v
+    p = Path(os.path.expanduser(v))
+    return str(p if p.is_absolute() else SCRIPT_DIR / p)
+
+
+def cli_path(value: str) -> Path:
+    """A path typed on the command line: relative to the current directory, as usual."""
+    return Path(os.path.expanduser(value)).resolve()
+
+
+def resolve_config_paths(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolves all path settings against the script's directory (see script_path)."""
+    for key in PATH_KEYS:
+        cfg[key] = script_path(cfg.get(key))
+    v = cfg.get("verify_tls")                 # old format: CA path in verify_tls
+    if isinstance(v, str) and ("/" in v or "\\" in v or v.lower().endswith((".pem", ".crt", ".cer"))):
+        cfg["verify_tls"] = script_path(v)
+    return cfg
+
+
+def find_config_file(explicit: Optional[str]) -> Optional[Path]:
+    """--config FILE: as typed (current directory), otherwise in the script's directory.
+    Without --config: CONFIG_CANDIDATES in the script's directory only."""
+    if explicit:
+        p = cli_path(explicit)
+        if p.is_file():
+            return p
+        alt = SCRIPT_DIR / os.path.expanduser(explicit)
+        if not Path(explicit).is_absolute() and alt.is_file():
+            return alt
+        return p                              # does not exist: the caller reports it
+    for name in CONFIG_CANDIDATES:
+        log.debug("Looking for config: %s %s", SCRIPT_DIR / name,
+                  "(found)" if (SCRIPT_DIR / name).is_file() else "(not found)")
+        if (SCRIPT_DIR / name).is_file():
+            return SCRIPT_DIR / name
+    return None
+
+
 def lock_path(cfg: Dict[str, Any]) -> Path:
     """The lock file: lock_file from the config, otherwise <state file name>.lock in the
     directory of this script (not the current directory), e.g. epo_state.lock. Named after
@@ -344,8 +404,8 @@ def lock_path(cfg: Dict[str, Any]) -> Path:
     each other."""
     explicit = str(cfg.get("lock_file") or "").strip()
     if explicit:
-        return Path(explicit)
-    return Path(__file__).resolve().parent / (Path(str(cfg["state_file"])).stem + ".lock")
+        return Path(script_path(explicit))
+    return SCRIPT_DIR / (Path(str(cfg["state_file"])).stem + ".lock")
 
 
 class Lock:
@@ -1407,7 +1467,7 @@ def basic_config_template() -> Dict[str, Any]:
 def create_config_file(target: str, force: bool) -> None:
     """--create-config-file: writes basic_config_template() to target (chmod 600).
     An existing file is never overwritten without confirmation (or --force)."""
-    path = Path(target)
+    path = cli_path(target)
     if path.exists():
         if path.is_dir():
             print("ERROR: {} is a directory. Give a file name, e.g. {}/epo_config.json".format(path, path),
@@ -1464,7 +1524,7 @@ def validate_required(cfg: Dict[str, Any]) -> None:
 def log_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Validates the log settings: {"path", "level", "max_bytes", "backups"}. Raises ValueError."""
     raw_path = str(cfg.get("log_file") or "").strip()
-    path = Path(raw_path) if raw_path else Path(__file__).resolve().parent / LOG_FILE_NAME
+    path = Path(script_path(raw_path)) if raw_path else SCRIPT_DIR / LOG_FILE_NAME
     level = str(cfg.get("log_level") or "INFO").strip().upper()
     if level == "WARN":
         level = "WARNING"
@@ -1543,21 +1603,11 @@ def verify_config_file(target: Optional[str]) -> bool:
         print("  [{:<5}] {:<22} {}".format(level, key, msg))
 
     # --- which file
-    if target:
-        path = Path(target)
-    else:
-        path = None
-        for d in (Path(__file__).resolve().parent, Path.cwd()):
-            for name in CONFIG_CANDIDATES:
-                if (d / name).is_file():
-                    path = d / name
-                    break
-            if path:
-                break
-        if path is None:
-            print("No config file found ({}). Give the file: --verify-config-file FILE".format(
-                ", ".join(CONFIG_CANDIDATES)))
-            return False
+    path = find_config_file(target)
+    if path is None:
+        print("No config file found in {} ({}). Give the file: --verify-config-file FILE".format(
+            SCRIPT_DIR, ", ".join(CONFIG_CANDIDATES)))
+        return False
     print("Verifying config file {}".format(path))
 
     # --- file and JSON syntax
@@ -1608,6 +1658,8 @@ def verify_config_file(target: Optional[str]) -> bool:
         say("WARN", key, "unknown key, ignored" + (" - did you mean \"{}\"?".format(close[0]) if close else ""))
     cfg = dict(DEFAULT_CONFIG)
     cfg.update({k: v for k, v in cfg_keys.items() if k in DEFAULT_CONFIG})
+    resolve_config_paths(cfg)
+    say("OK", "base directory", "{} (relative paths in the config are relative to it)".format(SCRIPT_DIR))
 
     def given(key: str) -> bool:
         return key in cfg_keys
@@ -1909,26 +1961,15 @@ def load_config(explicit: Optional[str]) -> Dict[str, Any]:
     and the current directory. If none is found, the defaults in the script are used.
     Keys missing from the file get their default value."""
     cfg = dict(DEFAULT_CONFIG)
-    path = None
-    if explicit:
-        path = Path(explicit)
-        if not path.is_file():
-            log.error("The config file %s does not exist.", path)
-            sys.exit(2)
-    else:
-        for d in (Path(__file__).resolve().parent, Path.cwd()):
-            for name in CONFIG_CANDIDATES:
-                log.debug("Looking for config: %s %s", d / name, "(found)" if (d / name).is_file() else "(not found)")
-                if (d / name).is_file():
-                    path = d / name
-                    break
-            if path:
-                break
+    path = find_config_file(explicit)
+    if explicit and not path.is_file():
+        log.error("The config file %s does not exist (also looked in %s).", explicit, SCRIPT_DIR)
+        sys.exit(2)
 
     if path is None:
-        log.warning("No config file found (%s), using the defaults in the script.",
-                    ", ".join(CONFIG_CANDIDATES))
-        return cfg
+        log.warning("No config file found in %s (%s), using the defaults in the script.",
+                    SCRIPT_DIR, ", ".join(CONFIG_CANDIDATES))
+        return resolve_config_paths(cfg)
 
     with open(str(path), encoding="utf-8") as fh:
         text = fh.read()
@@ -1957,6 +1998,7 @@ def load_config(explicit: Optional[str]) -> Dict[str, Any]:
     log.info("Read config from %s", path)
     log.debug("Values from the file: %s", masked(user_cfg))
     cfg["_config_path"] = str(path)
+    resolve_config_paths(cfg)
     if (user_cfg.get("password") or user_cfg.get("password_b64")) and os.name == "posix":
         mode = path.stat().st_mode & 0o777
         if mode & 0o077:
@@ -2044,8 +2086,9 @@ Add it to the config file, e.g.:
 NOTE: base64 only hides the password from casual view - protect the file with chmod 600.""")
     ap.add_argument("--version", action="version",
                     version="%(prog)s {} ({})".format(__version__, __author__))
-    ap.add_argument("--config", help="JSON config file. Without it, "
-                    + ", ".join(CONFIG_CANDIDATES) + " is searched next to the script / in the current directory")
+    ap.add_argument("--config", help="JSON config file (relative to the current directory, otherwise the "
+                    "script's directory). Without it, " + ", ".join(CONFIG_CANDIDATES)
+                    + " is searched in the script's directory")
     ap.add_argument("--start-index", type=int, help="Fetch from this AutoID (inclusive, ignores the state)")
     ap.add_argument("--fetch-id", metavar="ID",
                     help="Fetch exactly these AutoIDs and exit: one id (15392277), a range (1-3) or a "
@@ -2065,9 +2108,9 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
                     help="Check a config file without connecting to ePO: JSON syntax, REQUIRED fields, "
                          "values, files/directories and permissions. Without FILE: --config or the "
                          "default search. Exit 0 = valid, 1 = errors")
-    ap.add_argument("--create-config-file", nargs="?", const="epo_config.json", metavar="FILE",
+    ap.add_argument("--create-config-file", nargs="?", const=str(SCRIPT_DIR / "epo_config.json"), metavar="FILE",
                     help="Create a basic config file with the REQUIRED fields marked and exit "
-                         "(default file: epo_config.json in the current directory). Warns and asks "
+                         "(default file: epo_config.json in the script's directory). Warns and asks "
                          "before overwriting an existing file")
     ap.add_argument("--force", action="store_true",
                     help="With --create-config-file: overwrite an existing file without asking")
@@ -2113,7 +2156,7 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
     setup_file_logging(cfg, args.debug, buffer, "=== Start epo_fetch_events {}: {} (config {})".format(
         __version__, " ".join(sys.argv[1:]) or "incremental fetch", cfg.get("_config_path", "defaults")))
     if args.output_dir:
-        cfg["output_dir"] = args.output_dir
+        cfg["output_dir"] = str(cli_path(args.output_dir))
     try:
         cfg["start_index"] = parse_start_index(cfg["start_index"])
         cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
