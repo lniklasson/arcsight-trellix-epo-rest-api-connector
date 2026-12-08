@@ -21,6 +21,8 @@
   "timeout": 120,
   "max_retries": 6,
   "max_pages": 0,
+  "processed_cleanup_minutes": 60,
+  "processed_cleanup_pattern": "*.json.processed",
   "lock_stale_seconds": 21600,
 
   "server_host_name": "epo01.example.local",

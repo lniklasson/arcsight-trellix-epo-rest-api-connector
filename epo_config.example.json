@@ -99,5 +99,11 @@
   "max_retries": 6,
 
   "_max_pages": "Max number of pages per run, 0 = unlimited",
-  "max_pages": 0
+  "max_pages": 0,
+
+  "_processed_cleanup_minutes": "Delete files in output_dir that ArcSight has read and renamed (Folder Follower action Rename) when older than this many minutes. 0 = never delete",
+  "processed_cleanup_minutes": 60,
+
+  "_processed_cleanup_pattern": "File name pattern for read files. Patterns that would match unread .json files are refused",
+  "processed_cleanup_pattern": "*.json.processed"
 }

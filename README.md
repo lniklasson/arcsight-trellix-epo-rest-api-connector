@@ -178,6 +178,9 @@ Base64 is encoding, not encryption – protect the config file with `chmod 600`.
 1. Copy `trellix_epo.jsonparser.properties` to `<ARCSIGHT_HOME>/current/user/agent/flexagent/`
 2. Install a **JSON Folder Follower** connector with Configuration File `trellix_epo`
 3. Point the folder at `output_dir`, wildcard `*.json`
+4. Set "Action upon reaching EOF" to **Rename** (suffix `.processed`). The script deletes
+   `*.json.processed` files older than `processed_cleanup_minutes` (default 60, 0 = off) at the
+   start of each run, so `output_dir` does not grow. Unread `.json` files are never deleted.
 
 The parser follows ArcSight's mapping table for ePO (e.g. dvc/dvchost = the ePO server,
 cs1–cs5, cn1–cn2, oldFile* = system properties, severity 0–2 High / 3–4 Medium / 5–7 Low).

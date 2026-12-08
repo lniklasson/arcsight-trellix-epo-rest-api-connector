@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 #  Name     : epo_fetch_events.py
-#  Version  : 1.22.0
+#  Version  : 1.23.0
 #  Date     : 2026-12-08
 #  Author   : Lars Niklasson (github.com/lniklasson)
 #  License  : MIT (see LICENSE)
@@ -9,6 +9,11 @@
 #             for the ArcSight JSON Folder Follower (parser: trellix_epo.jsonparser.properties)
 # -----------------------------------------------------------------------------
 #  Changelog
+#  1.23.0 2026-12-08  Clean-up: files matching processed_cleanup_pattern (default
+#                     "*.json.processed", the files ArcSight has read and renamed) in
+#                     output_dir that are older than processed_cleanup_minutes (default 60,
+#                     0 = off) are deleted at the start of each run. A pattern that would
+#                     match unread .json files is refused.
 #  1.22.0 2026-12-08  Everything is based on the script's directory, not the current directory:
 #                     relative paths in the config and the defaults (output_dir, state_file,
 #                     lock_file, log_file, ca_cert) are resolved against the script's directory,
@@ -183,7 +188,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-__version__ = "1.22.0"
+__version__ = "1.23.0"
 __author__ = "Lars Niklasson (github.com/lniklasson)"
 
 # All relative paths in the config and all defaults are based on this directory
@@ -253,6 +258,10 @@ DEFAULT_CONFIG = {  # type: Dict[str, Any]
     "timeout": 120,
     "max_retries": 6,
     "max_pages": 0,              # 0 = unlimited per run
+    # Files in output_dir that ArcSight has read and renamed (Folder Follower "Rename" action)
+    # are deleted when older than this many minutes. 0 = never delete.
+    "processed_cleanup_minutes": 60,
+    "processed_cleanup_pattern": "*.json.processed",
     "lock_stale_seconds": 6 * 3600,
     "lock_file": "",             # empty = <state file name>.lock in the script's directory
     # --- Enrichment (according to ArcSight's ePO mapping) ------------------------------
@@ -1226,9 +1235,68 @@ def fetch_latest_id(cfg: dict, password: str) -> bool:
     return True
 
 
+def check_cleanup_pattern(pattern: Any) -> str:
+    """The clean-up pattern must not match unread or half-written files. Raises ValueError."""
+    p = str(pattern or "").strip()
+    if not p or "/" in p or "\\" in p:
+        raise ValueError("processed_cleanup_pattern must be a file name pattern such as "
+                         "\"*.json.processed\" (got {!r})".format(pattern))
+    for probe in ("epo_events_000000000001_000000000002_20260101T000000Z.json",
+                  "epo_events_000000000001_000000000002_20260101T000000Z.json.part",
+                  "epo_events_000000000001_000000000002_20260101T000000Z_fetchid.json"):
+        if fnmatch.fnmatch(probe, p):
+            raise ValueError("processed_cleanup_pattern {!r} would also delete files ArcSight has not "
+                             "read yet ({}) - use e.g. \"*.json.processed\"".format(p, probe.rsplit("_", 1)[-1]))
+    return p
+
+
+def cleanup_processed(cfg: dict) -> int:
+    """Deletes files in output_dir that match processed_cleanup_pattern and are older than
+    processed_cleanup_minutes. Only files directly in output_dir, never directories.
+    Returns the number of deleted files."""
+    try:
+        minutes = float(cfg.get("processed_cleanup_minutes") or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes <= 0:
+        log.debug("Clean-up of processed files is off (processed_cleanup_minutes = 0)")
+        return 0
+    pattern = check_cleanup_pattern(cfg.get("processed_cleanup_pattern"))
+    out_dir = Path(cfg["output_dir"])
+    if not out_dir.is_dir():
+        return 0
+    limit = time.time() - minutes * 60
+    deleted = kept = freed = 0
+    for f in out_dir.iterdir():
+        if not fnmatch.fnmatch(f.name, pattern):
+            continue
+        try:
+            st = f.lstat()
+            if not f.is_file() or f.is_symlink():
+                continue
+            if st.st_mtime >= limit:
+                kept += 1
+                continue
+            f.unlink()
+            deleted += 1
+            freed += st.st_size
+            log.debug("Deleted %s (%.0f min old)", f.name, (time.time() - st.st_mtime) / 60)
+        except FileNotFoundError:
+            continue                      # removed by someone else meanwhile
+        except OSError as exc:
+            log.warning("Could not delete %s: %s", f, exc)
+    if deleted:
+        log.info("Clean-up: deleted %d processed file(s) older than %g min from %s (%.1f MB), %d newer kept",
+                 deleted, minutes, out_dir, freed / 1048576.0, kept)
+    else:
+        log.debug("Clean-up: no processed files older than %g min (%d newer)", minutes, kept)
+    return deleted
+
+
 def run(cfg: dict, password: str, start_override: Optional[int]) -> int:
     out_dir, state_path = Path(cfg["output_dir"]), Path(cfg["state_file"])
     out_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_processed(cfg)
 
     state = load_state(state_path)
     client = EpoClient(cfg, password)
@@ -1451,6 +1519,10 @@ def basic_config_template() -> Dict[str, Any]:
 
         "_page_size": "OPTIONAL - number of events per call/file",
         "page_size": d["page_size"],
+
+        "_processed_cleanup_minutes": "OPTIONAL - delete *.json.processed files (read by ArcSight) in "
+                                      "output_dir older than this many minutes. 0 = never",
+        "processed_cleanup_minutes": d["processed_cleanup_minutes"],
 
         "_log_level": "OPTIONAL - level in the log file epo_fetch_events.log next to the script: "
                       "DEBUG, INFO, WARNING or ERROR",
@@ -1886,6 +1958,18 @@ def verify_config_file(target: Optional[str]) -> bool:
     elif given("product_names"):
         say("OK", "product_names", "{} product code(s)".format(len(pn)))
 
+    # --- clean-up of processed files
+    try:
+        mins = float(cfg["processed_cleanup_minutes"])
+        if mins < 0:
+            raise ValueError
+        pat = check_cleanup_pattern(cfg["processed_cleanup_pattern"])
+        say("OK", "processed clean-up", "off" if mins == 0 else
+            "{} older than {:g} min in output_dir".format(pat, mins))
+    except (TypeError, ValueError) as exc:
+        say("ERROR", "processed clean-up", str(exc) if str(exc) else
+            "processed_cleanup_minutes must be a number >= 0 (got {!r})".format(cfg["processed_cleanup_minutes"]))
+
     # --- log file
     try:
         lst = log_settings(cfg)
@@ -2161,6 +2245,9 @@ NOTE: base64 only hides the password from casual view - protect the file with ch
         cfg["start_index"] = parse_start_index(cfg["start_index"])
         cfg["_user_patterns"] = compile_user_patterns(cfg["system_user_patterns"])
         as_bool(cfg["normalize_users"]); as_bool(cfg["use_logged_on_user"]); as_bool(cfg["split_domain"])
+        if float(cfg["processed_cleanup_minutes"]) < 0:
+            raise ValueError("processed_cleanup_minutes must be >= 0 (0 = off)")
+        check_cleanup_pattern(cfg["processed_cleanup_pattern"])
         if not isinstance(cfg["product_names"], dict):
             raise ValueError("product_names must be an object {\"PRODUCT_CODE_PREFIX\": \"Product name\"}")
         if not isinstance(cfg["user_lookup_order"], list) or not cfg["user_lookup_order"] or any(
